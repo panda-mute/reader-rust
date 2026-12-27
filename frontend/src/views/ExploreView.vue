@@ -121,10 +121,16 @@ async function handleBookClick(book: Book | SearchBook) {
   const targetIndex = b.durChapterIndex || 0
 
   try {
-    const loadBookTask = readerStore.loadBook(b)
+    await readerStore.loadBook(b)
+    if (!readerStore.chapters.length) {
+      appStore.showToast('未能从该书源解析到章节目录', 'warning')
+      return
+    }
+    const safeIndex = Math.max(0, Math.min(targetIndex, readerStore.chapters.length - 1))
+    await readerStore.loadChapter(safeIndex)
     await router.push('/reader')
-    await loadBookTask
-    await readerStore.loadChapter(targetIndex)
+  } catch (e: unknown) {
+    appStore.showToast((e as Error).message || '打开书籍失败', 'error')
   } finally {
     openingBookUrl.value = ''
   }

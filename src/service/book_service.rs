@@ -275,6 +275,8 @@ impl BookService {
 
         self.apply_source_cookie(user_ns, source, &mut spec.headers)
             .await;
+        // Cap retries on search so unresponsive sources don't block multi-source searches for minutes
+        spec.retry = spec.retry.min(1);
 
         tracing::debug!("search_book fetched spec: {:?}", spec);
         let res = self.fetch_with_rate(source, spec).await.map_err(|e| {
@@ -327,6 +329,60 @@ impl BookService {
         parse_explore_kinds(source)
     }
 
+    pub async fn explore_kinds_async(
+        &self,
+        source: &BookSource,
+    ) -> Result<Vec<ExploreKind>, AppError> {
+        let source = source.clone();
+        tokio::task::spawn_blocking(move || parse_explore_kinds(&source))
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?
+    }
+
+    async fn parse_book_info_blocking(
+        &self,
+        source: &BookSource,
+        body: String,
+        base_url: String,
+        book_url: String,
+    ) -> Result<Book, AppError> {
+        let parser = self.parser.clone();
+        let source = source.clone();
+        tokio::task::spawn_blocking(move || parser.book_info(&source, &body, &base_url, &book_url))
+            .await
+            .map_err(|e| AppError::Internal(e.into()))
+    }
+
+    async fn parse_chapter_list_blocking(
+        &self,
+        source: &BookSource,
+        body: String,
+        base_url: String,
+    ) -> Result<(Vec<BookChapter>, Vec<String>), AppError> {
+        let parser = self.parser.clone();
+        let source = source.clone();
+        tokio::task::spawn_blocking(move || parser.chapter_list(&source, &body, &base_url))
+            .await
+            .map_err(|e| AppError::Internal(e.into()))
+    }
+
+    async fn parse_content_blocking(
+        &self,
+        source: &BookSource,
+        body: String,
+        base_url: String,
+    ) -> Result<(String, Option<String>), AppError> {
+        let parser = self.parser.clone();
+        let source = source.clone();
+        tokio::task::spawn_blocking(move || {
+            let content = parser.content(&source, &body, &base_url);
+            let next_url = parser.next_content_url(&source, &body, &base_url);
+            (content, next_url)
+        })
+        .await
+        .map_err(|e| AppError::Internal(e.into()))
+    }
+
     pub async fn test_book_source_availability(
         &self,
         user_ns: &str,
@@ -361,7 +417,7 @@ impl BookService {
             (false, Some("missing searchUrl or ruleSearch".to_string()))
         };
 
-        let explore_url = self.explore_kinds(source).ok().and_then(|kinds| {
+        let explore_url = self.explore_kinds_async(source).await.ok().and_then(|kinds| {
             kinds
                 .into_iter()
                 .filter_map(|kind| kind.url)
@@ -400,7 +456,7 @@ impl BookService {
             .filter(|v| !v.trim().is_empty())
             .ok_or_else(|| AppError::BadRequest("missing loginUrl".to_string()))?;
 
-        let spec = analyze_url(&login_url, "", 1, &source.book_source_url, source)?;
+        let spec = analyze_url_blocking(&login_url, "", 1, &source.book_source_url, source).await?;
 
         let res = self.fetch_with_rate(source, spec).await?;
         let check_result = if let Some(login_check_js) = source
@@ -408,9 +464,18 @@ impl BookService {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
         {
-            Some(with_js_lib(source.js_lib.as_deref(), || {
-                eval_js(login_check_js, &res.body, &res.url).unwrap_or_default()
-            }))
+            let js_lib = source.js_lib.clone();
+            let script = login_check_js.to_string();
+            let body_clone = res.body.clone();
+            let url_clone = res.url.clone();
+            let evaluated = tokio::task::spawn_blocking(move || {
+                with_js_lib(js_lib.as_deref(), || {
+                    eval_js(&script, &body_clone, &url_clone).unwrap_or_default()
+                })
+            })
+            .await
+            .unwrap_or_default();
+            Some(evaluated)
         } else {
             None
         };
@@ -434,7 +499,30 @@ impl BookService {
         let res = self
             .fetch_source_url(user_ns, source, book_url, &source.book_source_url)
             .await?;
-        Ok(self.parser.book_info(source, &res.body, &res.url, book_url))
+        self.parse_book_info_blocking(source, res.body, res.url, book_url.to_string())
+            .await
+    }
+
+    /// Fetch book detail page once and return both parsed `Book` and the fetched response
+    /// so callers can avoid double-fetching when `tocUrl == bookUrl`.
+    pub async fn get_book_info_with_response(
+        &self,
+        user_ns: &str,
+        source: &BookSource,
+        book_url: &str,
+    ) -> Result<(Book, FetchResponse), AppError> {
+        let res = self
+            .fetch_source_url(user_ns, source, book_url, &source.book_source_url)
+            .await?;
+        let book = self
+            .parse_book_info_blocking(
+                source,
+                res.body.clone(),
+                res.url.clone(),
+                book_url.to_string(),
+            )
+            .await?;
+        Ok((book, res))
     }
 
     pub async fn get_chapter_list(
@@ -482,7 +570,20 @@ impl BookService {
         let res = self
             .fetch_source_url(user_ns, source, toc_url, &source.book_source_url)
             .await?;
-        let (chapters, next_urls) = self.parser.chapter_list(source, &res.body, &res.url);
+        self.parse_chapter_list_first_page_from_response(user_ns, source, toc_url, res)
+            .await
+    }
+
+    pub async fn parse_chapter_list_first_page_from_response(
+        &self,
+        user_ns: &str,
+        source: &BookSource,
+        toc_url: &str,
+        res: FetchResponse,
+    ) -> Result<(Vec<BookChapter>, ChapterPagination), AppError> {
+        let (chapters, next_urls) = self
+            .parse_chapter_list_blocking(source, res.body, res.url.clone())
+            .await?;
 
         let mut chapter_index = 0i32;
         let mut result = Vec::new();
@@ -568,9 +669,9 @@ impl BookService {
                         &pagination.source.book_source_url,
                     )
                     .await?;
-                let (chapters, _) =
-                    self.parser
-                        .chapter_list(&pagination.source, &res.body, &res.url);
+                let (chapters, _) = self
+                    .parse_chapter_list_blocking(&pagination.source, res.body, res.url)
+                    .await?;
 
                 // Check if this page is a duplicate (all chapters already seen)
                 // This handles cases where the first page URL differs from toc_url (e.g., different domain)
@@ -582,18 +683,14 @@ impl BookService {
                     continue;
                 }
 
-                for ch in chapters {
+                for mut ch in chapters {
                     if seen_chapter_urls.contains(&ch.url) {
                         continue;
                     }
                     seen_chapter_urls.insert(ch.url.clone());
 
-                    all_chapters.push(BookChapter {
-                        title: ch.title,
-                        url: ch.url,
-                        index: chapter_index,
-                        ..Default::default()
-                    });
+                    ch.index = chapter_index;
+                    all_chapters.push(ch);
                     chapter_index += 1;
                 }
             }
@@ -614,9 +711,9 @@ impl BookService {
                         &pagination.source.book_source_url,
                     )
                     .await?;
-                let (chapters, next_urls) =
-                    self.parser
-                        .chapter_list(&pagination.source, &res.body, &res.url);
+                let (chapters, next_urls) = self
+                    .parse_chapter_list_blocking(&pagination.source, res.body, res.url)
+                    .await?;
 
                 // Check if this page is a duplicate
                 let all_seen = chapters
@@ -627,18 +724,14 @@ impl BookService {
                     break; // Stop following pagination if we hit a duplicate page
                 }
 
-                for ch in chapters {
+                for mut ch in chapters {
                     if seen_chapter_urls.contains(&ch.url) {
                         continue;
                     }
                     seen_chapter_urls.insert(ch.url.clone());
 
-                    all_chapters.push(BookChapter {
-                        title: ch.title,
-                        url: ch.url,
-                        index: chapter_index,
-                        ..Default::default()
-                    });
+                    ch.index = chapter_index;
+                    all_chapters.push(ch);
                     chapter_index += 1;
                 }
 
@@ -671,22 +764,20 @@ impl BookService {
         let res = self
             .fetch_source_url(user_ns, source, toc_url, &source.book_source_url)
             .await?;
-        let (chapters, next_urls) = self.parser.chapter_list(source, &res.body, &res.url);
+        let (chapters, next_urls) = self
+            .parse_chapter_list_blocking(source, res.body, res.url)
+            .await?;
 
         visited_page_urls.insert(toc_url.to_string());
 
         // Add first page chapters with deduplication
-        for ch in chapters {
+        for mut ch in chapters {
             if seen_chapter_urls.contains(&ch.url) {
                 continue;
             }
             seen_chapter_urls.insert(ch.url.clone());
-            all_chapters.push(BookChapter {
-                title: ch.title,
-                url: ch.url,
-                index: chapter_index,
-                ..Default::default()
-            });
+            ch.index = chapter_index;
+            all_chapters.push(ch);
             chapter_index += 1;
         }
 
@@ -708,19 +799,17 @@ impl BookService {
                 let res = self
                     .fetch_source_url(user_ns, source, &url, &source.book_source_url)
                     .await?;
-                let (chapters, _) = self.parser.chapter_list(source, &res.body, &res.url);
+                let (chapters, _) = self
+                    .parse_chapter_list_blocking(source, res.body, res.url)
+                    .await?;
 
-                for ch in chapters {
+                for mut ch in chapters {
                     if seen_chapter_urls.contains(&ch.url) {
                         continue;
                     }
                     seen_chapter_urls.insert(ch.url.clone());
-                    all_chapters.push(BookChapter {
-                        title: ch.title,
-                        url: ch.url,
-                        index: chapter_index,
-                        ..Default::default()
-                    });
+                    ch.index = chapter_index;
+                    all_chapters.push(ch);
                     chapter_index += 1;
                 }
             }
@@ -736,19 +825,17 @@ impl BookService {
                 let res = self
                     .fetch_source_url(user_ns, source, &current_url, &source.book_source_url)
                     .await?;
-                let (chapters, next_urls) = self.parser.chapter_list(source, &res.body, &res.url);
+                let (chapters, next_urls) = self
+                    .parse_chapter_list_blocking(source, res.body, res.url)
+                    .await?;
 
-                for ch in chapters {
+                for mut ch in chapters {
                     if seen_chapter_urls.contains(&ch.url) {
                         continue;
                     }
                     seen_chapter_urls.insert(ch.url.clone());
-                    all_chapters.push(BookChapter {
-                        title: ch.title,
-                        url: ch.url,
-                        index: chapter_index,
-                        ..Default::default()
-                    });
+                    ch.index = chapter_index;
+                    all_chapters.push(ch);
                     chapter_index += 1;
                 }
 
@@ -802,7 +889,9 @@ impl BookService {
                 .fetch_source_url(user_ns, source, &current_url, &source.book_source_url)
                 .await?;
             tracing::debug!("get_content fetch done, body len={}", res.body.len());
-            let content = self.parser.content(source, &res.body, &res.url);
+            let (content, next_url_opt) = self
+                .parse_content_blocking(source, res.body, res.url)
+                .await?;
             tracing::debug!("get_content parsed content len={}", content.len());
 
             if !content.is_empty() {
@@ -813,7 +902,7 @@ impl BookService {
             }
 
             // Check for next page
-            if let Some(next_url) = self.parser.next_content_url(source, &res.body, &res.url) {
+            if let Some(next_url) = next_url_opt {
                 tracing::debug!("get_content found next_url: {}", next_url);
                 if should_follow_content_page(chapter_url, &current_url, &next_url) {
                     current_url = next_url;

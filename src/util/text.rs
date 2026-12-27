@@ -23,13 +23,11 @@ pub fn normalize_source_url(input: &str) -> String {
 
 pub fn repair_encoded_url(input: &str) -> String {
     let normalized = normalize_source_url(input);
-    if !(normalized.contains("%3F")
-        || normalized.contains("%3f")
-        || normalized.contains("%26")
-        || normalized.contains("%26")
-        || normalized.contains("%3D")
-        || normalized.contains("%3d"))
-    {
+    let lower = normalized.to_ascii_lowercase();
+    let Some(encoded_q) = lower.find("%3f") else {
+        return normalized;
+    };
+    if normalized[..encoded_q].contains('?') {
         return normalized;
     }
 
@@ -39,6 +37,5 @@ pub fn repair_encoded_url(input: &str) -> String {
         .replace("%26", "&")
         .replace("%3D", "=")
         .replace("%3d", "=")
-        .replace("%23", "#")
         .replace("%23", "#")
 }

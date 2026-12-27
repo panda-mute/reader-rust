@@ -69,6 +69,41 @@ export function readRemoteSourceFile(url: string) {
   return http.post<string[]>('/readRemoteSourceFile', { url }).then((r) => r.data)
 }
 
+export interface YioveCatalogItem {
+  id: string
+  name?: string
+  bookSourceName?: string
+  url?: string
+  bookSourceUrl?: string
+  description?: string
+  total?: number
+  view_total?: number
+  importUrl?: string
+}
+
+export interface YioveCatalogResponse {
+  items: YioveCatalogItem[]
+  page?: number
+  pages?: number
+  total?: number
+}
+
+export function getYioveCatalog(params: {
+  kind: 'collections' | 'sources'
+  page?: number
+  pageSize?: number
+}) {
+  return http
+    .get<YioveCatalogResponse>('/yioveCatalog', {
+      params: {
+        kind: params.kind,
+        page: params.page ?? 1,
+        page_size: params.pageSize ?? 20,
+      },
+    })
+    .then((r) => r.data)
+}
+
 export function readSourceFile(file: File) {
   const formData = new FormData()
   formData.append('file', file)

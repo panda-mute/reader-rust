@@ -71,6 +71,7 @@ pub fn build_router(state: AppState) -> Router {
             "/reader3/readRemoteSourceFile",
             post(handlers::read_remote_source_file),
         )
+        .route("/reader3/yioveCatalog", get(handlers::get_yiove_catalog))
         .route("/reader3/readSourceFile", post(handlers::read_source_file))
         .route(
             "/reader3/searchBook",

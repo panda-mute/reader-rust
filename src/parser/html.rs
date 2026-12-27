@@ -69,29 +69,7 @@ fn legado_to_css(selector: &str) -> String {
         return selector[4..].to_string();
     }
 
-    // Already CSS selector format (index will be stripped in parse_selector_with_index)
-    if selector.starts_with('.') {
-        return selector.to_string();
-    }
-
-    if selector.starts_with('#') || selector.starts_with('[') {
-        return selector.to_string();
-    }
-
-    // Default: treat as class if it doesn't look like a tag
-    if selector
-        .chars()
-        .next()
-        .map(|c| c.is_alphabetic())
-        .unwrap_or(false)
-    {
-        let parts: Vec<&str> = selector.split_whitespace().collect();
-        if parts.len() > 1 {
-            return format!(".{}", parts.join("."));
-        }
-        return selector.to_string();
-    }
-
+    // Already CSS selector format (including descendant/child combinators like `ul.chapter li` or `div > a`)
     selector.to_string()
 }
 
@@ -501,7 +479,7 @@ pub fn extract_text(el: &ElementRef, extractor: &str) -> Option<String> {
 
     match extractor {
         "text" | "@text" => {
-            let text = el.text().collect::<Vec<_>>().join(" ");
+            let text = collect_visible_text(*el);
             let text = text.trim().to_string();
             if text.is_empty() {
                 None
@@ -521,8 +499,13 @@ pub fn extract_text(el: &ElementRef, extractor: &str) -> Option<String> {
             let mut own_text = String::new();
             for node in el.children() {
                 if let Some(text_node) = node.value().as_text() {
-                    own_text.push_str(text_node.text.trim());
-                    own_text.push(' ');
+                    let trimmed = text_node.text.trim();
+                    if !trimmed.is_empty() {
+                        if !own_text.is_empty() {
+                            own_text.push(' ');
+                        }
+                        own_text.push_str(trimmed);
+                    }
                 }
             }
             let text = own_text.trim().to_string();
@@ -548,6 +531,34 @@ pub fn extract_text(el: &ElementRef, extractor: &str) -> Option<String> {
     }
 }
 
+fn is_ignored_text_tag(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "script" | "style" | "noscript"
+    )
+}
+
+fn collect_visible_text(el: ElementRef) -> String {
+    let mut parts = Vec::new();
+    collect_visible_text_inner(el, &mut parts);
+    parts.join(" ")
+}
+
+fn collect_visible_text_inner(el: ElementRef, parts: &mut Vec<String>) {
+    for node in el.children() {
+        if let Some(text_node) = node.value().as_text() {
+            let text = text_node.text.trim();
+            if !text.is_empty() {
+                parts.push(text.to_string());
+            }
+        } else if let Some(child_el) = ElementRef::wrap(node) {
+            if !is_ignored_text_tag(child_el.value().name()) {
+                collect_visible_text_inner(child_el, parts);
+            }
+        }
+    }
+}
+
 fn parse_attr_extractor(extractor: &str) -> Option<&str> {
     let extractor = extractor.trim();
     let extractor = extractor.strip_prefix('@').unwrap_or(extractor);
@@ -557,7 +568,7 @@ fn parse_attr_extractor(extractor: &str) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-/// Get all text nodes from an element, preserving structure
+/// Get all text nodes from an element, preserving paragraph breaks
 fn get_text_nodes(el: &ElementRef) -> String {
     let mut texts = Vec::new();
     collect_text_nodes(*el, &mut texts);
@@ -573,12 +584,77 @@ fn collect_text_nodes(el: ElementRef, texts: &mut Vec<String>) {
             }
         }
         if let Some(child_el) = ElementRef::wrap(node) {
-            collect_text_nodes(child_el, texts);
+            if !is_ignored_text_tag(child_el.value().name()) {
+                collect_text_nodes(child_el, texts);
+            }
         }
     }
 }
 
+fn is_known_extractor(token: &str) -> bool {
+    let t = token.trim();
+    let stripped = t.strip_prefix('@').unwrap_or(t);
+    matches!(
+        stripped,
+        "text"
+            | "textNodes"
+            | "ownText"
+            | "html"
+            | "all"
+            | "href"
+            | "src"
+            | "content"
+            | "value"
+            | "title"
+            | "alt"
+            | "data-src"
+            | "data-original"
+            | "data-cover-original"
+    ) || parse_attr_extractor(t).is_some()
+}
+
 pub fn select_text_from_element(el: &ElementRef, rule: &str) -> Option<String> {
+    let rule = rule.trim();
+    if rule.is_empty() {
+        return None;
+    }
+
+    let combo = split_top_level(rule, &["&&", "||", "%%"]);
+    if let Some(operator) = combo.delimiter.as_deref() {
+        let mut results: Vec<String> = Vec::new();
+        for part in &combo.parts {
+            let val = select_text_from_element(el, part);
+            match operator {
+                "||" => {
+                    if let Some(v) = val.filter(|s| !s.trim().is_empty()) {
+                        return Some(v);
+                    }
+                }
+                "&&" | "%%" => {
+                    if let Some(v) = val.filter(|s| !s.trim().is_empty()) {
+                        results.push(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+        return if results.is_empty() {
+            None
+        } else {
+            Some(results.join("\n"))
+        };
+    }
+
+    if rule.contains("@@") {
+        let rules: Vec<&str> = rule.split("@@").collect();
+        let mut current = select_text_from_element(el, rules[0])?;
+        for r in rules.iter().skip(1) {
+            let sub_doc = Html::parse_document(&current);
+            current = select_text(&sub_doc, r)?;
+        }
+        return Some(current);
+    }
+
     let parts = split_top_level(rule, &["@"]).parts;
     let mut current_matches = vec![*el];
 
@@ -589,9 +665,25 @@ pub fn select_text_from_element(el: &ElementRef, rule: &str) -> Option<String> {
         }
 
         if i == parts.len() - 1 {
-            return current_matches
-                .into_iter()
-                .find_map(|current| extract_text(&current, part));
+            // If there is only 1 part and it doesn't match an attribute/extractor on `el`,
+            // try selecting a child element and taking its text (e.g., rule = ".title").
+            if let Some(found) = current_matches
+                .iter()
+                .find_map(|current| extract_text(current, part))
+            {
+                return Some(found);
+            }
+            if !is_known_extractor(part) {
+                let parsed = parse_selector_with_index(part);
+                for current in &current_matches {
+                    for matched in collect_matches_from_element(*current, &parsed) {
+                        if let Some(text) = extract_text(&matched, "text") {
+                            return Some(text);
+                        }
+                    }
+                }
+            }
+            return None;
         }
 
         let parsed = parse_selector_with_index(part);
@@ -613,49 +705,94 @@ pub fn select_text_from_element(el: &ElementRef, rule: &str) -> Option<String> {
 
 /// Select all matching elements and collect their text, joined by newlines
 pub fn select_all_text(doc: &Html, rule: &str) -> Option<String> {
-    let parts = split_top_level(rule, &["@"]).parts;
-    if parts.is_empty() {
+    let rule = rule.trim();
+    if rule.is_empty() {
         return None;
     }
 
-    let first_part = parts[0].trim();
-    let roots = collect_matches(doc, &parse_selector_with_index(first_part));
-    if roots.is_empty() {
-        return None;
-    }
-
-    if parts.len() > 1 {
-        let mut all_texts = Vec::new();
-        let sub_rule = parts[1..].join("@");
-
-        for root in roots {
-            let last_part = sub_rule.trim();
-            if let Some(text) = extract_text(&root, last_part) {
-                if !text.is_empty() {
-                    all_texts.push(text);
-                }
-                continue;
-            }
-
-            let parsed = parse_selector_with_index(sub_rule.trim());
-            for el in collect_matches_from_element(root, &parsed) {
-                if let Some(text) = extract_text(&el, "text") {
-                    if !text.is_empty() {
-                        all_texts.push(text);
+    let combo = split_top_level(rule, &["&&", "||", "%%"]);
+    if let Some(operator) = combo.delimiter.as_deref() {
+        let mut results: Vec<String> = Vec::new();
+        for part in &combo.parts {
+            let val = select_all_text(doc, part);
+            match operator {
+                "||" => {
+                    if let Some(v) = val.filter(|s| !s.trim().is_empty()) {
+                        return Some(v);
                     }
                 }
+                "&&" | "%%" => {
+                    if let Some(v) = val.filter(|s| !s.trim().is_empty()) {
+                        results.push(v);
+                    }
+                }
+                _ => {}
             }
         }
-
-        if all_texts.is_empty() {
-            return None;
-        }
-        return Some(all_texts.join("\n"));
+        return if results.is_empty() {
+            None
+        } else {
+            Some(results.join("\n"))
+        };
     }
 
+    if rule.contains("@@") {
+        let rules: Vec<&str> = rule.split("@@").collect();
+        let mut current = select_all_text(doc, rules[0])?;
+        for r in rules.iter().skip(1) {
+            let sub_doc = Html::parse_document(&current);
+            current = select_all_text(&sub_doc, r)?;
+        }
+        return Some(current);
+    }
+
+    let parts = split_top_level(rule, &["@"]).parts;
+    let non_empty: Vec<&str> = parts
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return None;
+    }
+
+    let last_is_extractor = non_empty.len() > 1 && is_known_extractor(non_empty[non_empty.len() - 1]);
+    let (selector_parts, extractor) = if last_is_extractor {
+        (
+            &non_empty[..non_empty.len() - 1],
+            non_empty[non_empty.len() - 1],
+        )
+    } else {
+        (&non_empty[..], "textNodes")
+    };
+
+    let mut current = collect_matches(doc, &parse_selector_with_index(selector_parts[0]));
+    for part in selector_parts.iter().skip(1) {
+        if current.is_empty() {
+            break;
+        }
+        let parsed = parse_selector_with_index(part);
+        let mut next = Vec::new();
+        for el in current {
+            next.extend(collect_matches_from_element(el, &parsed));
+        }
+        current = next;
+    }
+
+    if current.is_empty() {
+        return None;
+    }
+
+    // For block content extraction with `@text`, preserve paragraph breaks like Legado's textNodes
+    let effective_extractor = if matches!(extractor, "text" | "@text") {
+        "textNodes"
+    } else {
+        extractor
+    };
+
     let mut texts = Vec::new();
-    for root in roots {
-        if let Some(text) = extract_text(&root, "textNodes") {
+    for el in current {
+        if let Some(text) = extract_text(&el, effective_extractor) {
             if !text.is_empty() {
                 texts.push(text);
             }
@@ -756,11 +893,109 @@ pub fn select_text_list(doc: &Html, rule: &str) -> Vec<String> {
     results
 }
 
-/// XPath support using sxd-xpath
+/// Convert messy real-world HTML5 into well-formed XML 1.0 using html5ever (`scraper`)
+/// so `sxd_xpath` can evaluate full XPath 1.0 expressions against any HTML document.
+pub fn parse_html_as_xml(html: &str) -> Option<sxd_document::Package> {
+    if let Ok(pkg) = sxd_document::parser::parse(html) {
+        return Some(pkg);
+    }
+    let doc = Html::parse_document(html);
+    let mut xml = String::with_capacity(html.len() + 64);
+    serialize_html_node_as_xml(doc.root_element(), &mut xml);
+    sxd_document::parser::parse(&xml).ok()
+}
+
+fn sanitize_xml_name(raw: &str, fallback: &str) -> String {
+    // Strip namespace prefixes so XPath queries like `//div` work without namespace bindings
+    let local = raw.rsplit(':').next().unwrap_or(raw);
+    let mut out = String::with_capacity(local.len());
+    for (idx, ch) in local.chars().enumerate() {
+        let valid = if idx == 0 {
+            ch.is_ascii_alphabetic() || ch == '_'
+        } else {
+            ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.')
+        };
+        if valid {
+            out.push(ch);
+        } else if idx > 0 {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        fallback.to_string()
+    } else {
+        out
+    }
+}
+
+fn push_xml_escaped(text: &str, out: &mut String, escape_quotes: bool) {
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' if escape_quotes => out.push_str("&quot;"),
+            '\'' if escape_quotes => out.push_str("&apos;"),
+            // XML 1.0 valid character ranges
+            '\t' | '\n' | '\r' => out.push(ch),
+            c if (c as u32) >= 0x20 && !matches!(c as u32, 0xFFFE | 0xFFFF) => out.push(c),
+            _ => {}
+        }
+    }
+}
+
+fn serialize_html_node_as_xml(el: ElementRef, out: &mut String) {
+    let tag = sanitize_xml_name(el.value().name(), "node");
+    out.push('<');
+    out.push_str(&tag);
+
+    let mut seen_attrs = HashSet::new();
+    for (name, value) in el.value().attrs() {
+        // Skip xmlns declarations so default namespace doesn't break XPath tag matching
+        if name.eq_ignore_ascii_case("xmlns") || name.to_ascii_lowercase().starts_with("xmlns:") {
+            continue;
+        }
+        let attr_name = sanitize_xml_name(name, "attr");
+        if !seen_attrs.insert(attr_name.clone()) {
+            continue;
+        }
+        out.push(' ');
+        out.push_str(&attr_name);
+        out.push_str("=\"");
+        push_xml_escaped(value, out, true);
+        out.push('"');
+    }
+
+    let mut has_children = false;
+    for child in el.children() {
+        if child.value().is_text() || child.value().is_element() {
+            has_children = true;
+            break;
+        }
+    }
+
+    if !has_children {
+        out.push_str("/>");
+        return;
+    }
+
+    out.push('>');
+    for child in el.children() {
+        if let Some(text) = child.value().as_text() {
+            push_xml_escaped(&text.text, out, false);
+        } else if let Some(child_el) = ElementRef::wrap(child) {
+            serialize_html_node_as_xml(child_el, out);
+        }
+    }
+    out.push_str("</");
+    out.push_str(&tag);
+    out.push('>');
+}
+
+/// XPath support using sxd-xpath over HTML5-to-XML conversion
 pub fn select_xpath(html: &str, xpath: &str) -> Vec<String> {
-    let package = match sxd_document::parser::parse(html) {
-        Ok(p) => p,
-        Err(_) => return vec![],
+    let Some(package) = parse_html_as_xml(html) else {
+        return vec![];
     };
 
     let document = package.as_document();
@@ -769,7 +1004,11 @@ pub fn select_xpath(html: &str, xpath: &str) -> Vec<String> {
     match sxd_xpath::Factory::new().build(xpath) {
         Ok(Some(xpath_expr)) => match xpath_expr.evaluate(&context, document.root()) {
             Ok(value) => match value {
-                sxd_xpath::Value::Nodeset(ns) => ns.into_iter().map(|n| n.string_value()).collect(),
+                sxd_xpath::Value::Nodeset(ns) => ns
+                    .document_order()
+                    .into_iter()
+                    .map(|n| n.string_value())
+                    .collect(),
                 sxd_xpath::Value::String(s) => vec![s],
                 sxd_xpath::Value::Number(n) => vec![n.to_string()],
                 sxd_xpath::Value::Boolean(b) => vec![b.to_string()],

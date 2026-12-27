@@ -10,11 +10,16 @@ pub struct BookSource {
     pub book_source_name: String,
     pub book_source_group: Option<String>,
     pub book_source_url: String,
+    #[serde(deserialize_with = "deserialize_i32_option")]
     pub book_source_type: Option<i32>,
     pub book_url_pattern: Option<String>,
+    #[serde(deserialize_with = "deserialize_i32_option")]
     pub custom_order: Option<i32>,
+    #[serde(deserialize_with = "deserialize_bool_option")]
     pub enabled: Option<bool>,
+    #[serde(deserialize_with = "deserialize_bool_option")]
     pub enabled_explore: Option<bool>,
+    #[serde(deserialize_with = "deserialize_bool_option")]
     pub enabled_cookie_jar: Option<bool>,
     pub js_lib: Option<String>,
     pub concurrent_rate: Option<String>,
@@ -25,6 +30,7 @@ pub struct BookSource {
     pub cover_decode_js: Option<String>,
     #[serde(deserialize_with = "deserialize_i64_option")]
     pub last_update_time: Option<i64>,
+    #[serde(deserialize_with = "deserialize_i32_option")]
     pub weight: Option<i32>,
     pub explore_url: Option<String>,
     pub explore_screen: Option<String>,
@@ -45,7 +51,9 @@ pub struct BookSource {
     pub variable_comment: Option<String>,
     #[serde(deserialize_with = "deserialize_i64_option")]
     pub respond_time: Option<i64>,
+    #[serde(deserialize_with = "deserialize_bool_option")]
     pub load_with_base_url: Option<bool>,
+    #[serde(deserialize_with = "deserialize_bool_option")]
     pub single_url: Option<bool>,
 }
 
@@ -84,6 +92,63 @@ where
     }
 }
 
+fn deserialize_bool_option<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    match value {
+        Value::Null => Ok(None),
+        Value::Bool(b) => Ok(Some(b)),
+        Value::Number(num) => Ok(Some(num.as_i64().map(|n| n != 0).unwrap_or(true))),
+        Value::String(raw) => {
+            let raw = raw.trim();
+            if raw.is_empty() || raw.eq_ignore_ascii_case("null") {
+                Ok(None)
+            } else if raw.eq_ignore_ascii_case("true") || raw == "1" {
+                Ok(Some(true))
+            } else if raw.eq_ignore_ascii_case("false") || raw == "0" {
+                Ok(Some(false))
+            } else {
+                Ok(Some(true))
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+fn deserialize_i32_option<'de, D>(deserializer: D) -> Result<Option<i32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    match value {
+        Value::Null => Ok(None),
+        Value::Bool(b) => Ok(Some(i32::from(b))),
+        Value::Number(num) => Ok(num
+            .as_i64()
+            .or_else(|| num.as_f64().map(|f| f as i64))
+            .map(|n| n as i32)),
+        Value::String(raw) => {
+            let raw = raw.trim();
+            if raw.is_empty() || raw.eq_ignore_ascii_case("null") {
+                Ok(None)
+            } else if raw.eq_ignore_ascii_case("AUDIO") {
+                Ok(Some(1))
+            } else {
+                Ok(raw.parse::<i32>().ok())
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
 fn deserialize_i64_option<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
 where
     D: Deserializer<'de>,
@@ -94,23 +159,16 @@ where
     };
     match value {
         Value::Null => Ok(None),
-        Value::Number(num) => num
-            .as_i64()
-            .map(Some)
-            .ok_or_else(|| serde::de::Error::custom("expected i64-compatible number")),
+        Value::Number(num) => Ok(num.as_i64().or_else(|| num.as_f64().map(|f| f as i64))),
         Value::String(raw) => {
             let raw = raw.trim();
             if raw.is_empty() || raw.eq_ignore_ascii_case("null") {
                 Ok(None)
             } else {
-                raw.parse::<i64>()
-                    .map(Some)
-                    .map_err(serde::de::Error::custom)
+                Ok(raw.parse::<i64>().ok().or_else(|| raw.parse::<f64>().ok().map(|f| f as i64)))
             }
         }
-        other => Err(serde::de::Error::custom(format!(
-            "expected i64-compatible value, got {other}"
-        ))),
+        _ => Ok(None),
     }
 }
 

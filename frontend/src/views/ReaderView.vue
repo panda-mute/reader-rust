@@ -171,9 +171,10 @@
         </div>
 
         <div v-else>
-          <div class="chapter-title">{{ store.currentChapter?.title || '加载中...' }}</div>
+          <div class="chapter-title">{{ store.currentChapter?.title || (store.chapters.length ? '加载中...' : '未找到章节') }}</div>
 
           <div
+            v-if="formattedContent"
             ref="chapterTextRef"
             class="chapter-text"
             :style="{
@@ -181,6 +182,14 @@
             }"
             v-html="formattedContent"
           ></div>
+
+          <div v-else class="chapter-empty-state">
+            <p>本章内容为空或书源解析失败</p>
+            <div class="chapter-empty-actions">
+              <button class="next-btn" type="button" @click="reloadCurrentChapter">重新加载</button>
+              <button class="next-btn secondary" type="button" @click="store.openPanel('source')">切换书源</button>
+            </div>
+          </div>
 
           <div class="chapter-footer">
             <button class="next-btn" :disabled="!store.hasNext" @click="nextChapter">
@@ -517,6 +526,23 @@ function formatChapterHtml(rawText: string) {
 
   if (/<[a-z][\s\S]*>/i.test(text)) {
     wrapper.innerHTML = text
+    // Strip unsafe or layout-breaking tags from third-party book sources
+    wrapper.querySelectorAll('script, style, iframe, object, embed, noscript, link, meta').forEach((el) => el.remove())
+    wrapper.querySelectorAll('*').forEach((el) => {
+      for (const attr of Array.from(el.attributes)) {
+        const lower = attr.name.toLowerCase()
+        if (lower.startsWith('on') || (lower === 'href' && /^\s*javascript:/i.test(attr.value))) {
+          el.removeAttribute(attr.name)
+        }
+      }
+      if (el instanceof HTMLElement && el.style) {
+        el.style.color = ''
+        el.style.background = ''
+        el.style.backgroundColor = ''
+        el.style.fontFamily = ''
+      }
+    })
+
     const paragraphs = Array.from(wrapper.querySelectorAll('p')) as HTMLParagraphElement[]
     if (paragraphs.length) {
       paragraphs.forEach((paragraph) => {
@@ -531,6 +557,23 @@ function formatChapterHtml(rawText: string) {
         paragraph.style.marginBottom = `${config.value.paragraphSpacing}em`
         paragraph.classList.toggle('reader-indent', config.value.firstLineIndent)
       })
+    } else if (!wrapper.querySelector('img, table, ul, ol')) {
+      // Convert <br>/<div>-separated HTML text into clean <p> paragraphs for consistent typography
+      const normalizedText = wrapper.innerHTML
+        .replace(/<br\s*\/?>/gi, '\n')
+        .replace(/<\/(?:div|section|article|h[1-6]|li)>/gi, '\n')
+      const tmp = document.createElement('div')
+      tmp.innerHTML = normalizedText
+      const plain = tmp.textContent || ''
+      wrapper.innerHTML = plain
+        .split(/\n/)
+        .filter((line: string) => line.trim())
+        .map((line: string) => {
+          const shouldIndent = config.value.firstLineIndent
+          const content = escapeHtmlText(stripLeadingIndent(line.trimEnd()))
+          return `<p${shouldIndent ? ' class="reader-indent"' : ''} style="margin-top: 0; margin-bottom: ${config.value.paragraphSpacing}em;">${content}</p>`
+        })
+        .join('')
     }
   } else {
     wrapper.innerHTML = text
@@ -547,6 +590,14 @@ function formatChapterHtml(rawText: string) {
   appendLocalEpubAssetAuth(wrapper)
   highlightSearchText(wrapper)
   return wrapper.innerHTML
+}
+
+async function reloadCurrentChapter() {
+  try {
+    await store.refreshContent()
+  } catch (e: unknown) {
+    appStore.showToast((e as Error).message || '重新加载章节失败', 'error')
+  }
 }
 
 function appendLocalEpubAssetAuth(root: HTMLElement) {
@@ -2235,6 +2286,29 @@ watch(
 .next-btn:disabled {
   opacity: 0.2;
   cursor: not-allowed;
+}
+
+.chapter-empty-state {
+  min-height: 220px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  padding: 36px 20px;
+  text-align: center;
+  opacity: 0.8;
+}
+
+.chapter-empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 12px;
+}
+
+.next-btn.secondary {
+  border-style: dashed;
 }
 
 

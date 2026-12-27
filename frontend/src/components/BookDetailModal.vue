@@ -18,31 +18,33 @@
               <img
                 v-if="coverSrc"
                 :src="coverSrc"
-                :alt="book.name"
+                :alt="displayBook.name"
                 @error="coverFailed = true"
               />
               <div v-else class="cover-placeholder-lg">
-                <span>{{ book.name }}</span>
+                <span>{{ displayBook.name }}</span>
               </div>
             </div>
             <div class="book-header-info">
-              <h2>{{ book.name }}</h2>
-              <p class="author">{{ book.author || '未知作者' }}</p>
+              <h2>{{ displayBook.name }}</h2>
+              <p class="author">{{ displayBook.author || '未知作者' }}</p>
               <div class="book-tags">
-                <span v-if="book.kind" class="tag">{{ book.kind }}</span>
-                <span v-if="(book as Book).totalChapterNum" class="tag">共{{ (book as Book).totalChapterNum }}章</span>
-                <span v-if="(book as Book).originName" class="tag origin">{{ (book as Book).originName }}</span>
+                <span v-if="displayBook.kind" class="tag">{{ displayBook.kind }}</span>
+                <span v-if="chapters.length || (displayBook as Book).totalChapterNum" class="tag">
+                  共{{ chapters.length || (displayBook as Book).totalChapterNum }}章
+                </span>
+                <span v-if="(displayBook as Book).originName" class="tag origin">{{ (displayBook as Book).originName }}</span>
               </div>
-              <p v-if="(book as Book).durChapterTitle" class="progress">
-                已读至：{{ (book as Book).durChapterTitle }}
+              <p v-if="(displayBook as Book).durChapterTitle" class="progress">
+                已读至：{{ (displayBook as Book).durChapterTitle }}
               </p>
             </div>
           </div>
 
           <!-- Intro -->
-          <div v-if="book.intro" class="book-intro">
+          <div v-if="displayBook.intro" class="book-intro">
             <h3>简介</h3>
-            <p>{{ book.intro }}</p>
+            <p>{{ displayBook.intro }}</p>
           </div>
 
           <!-- Chapters -->
@@ -53,7 +55,7 @@
                 v-for="(chapter, i) in displayChapters"
                 :key="chapter.url"
                 class="chapter-item"
-                :class="{ current: i === (book as Book).durChapterIndex }"
+                :class="{ current: i === (displayBook as Book).durChapterIndex }"
                 @click="readChapter(i)"
               >
                 <span class="chapter-index">{{ i + 1 }}</span>
@@ -72,15 +74,22 @@
             <div class="loading-spinner"></div>
             加载目录中...
           </div>
+          <div v-else-if="chaptersError" class="chapter-error">
+            <span>{{ chaptersError }}</span>
+            <button class="retry-inline-btn" type="button" @click="loadBookDetails">重试</button>
+          </div>
 
           <!-- Actions -->
           <div class="modal-actions">
-            <button class="action-btn primary" @click="startReading">
+            <button class="action-btn primary" :disabled="opening" @click="startReading">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18">
                 <path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z" />
                 <path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z" />
               </svg>
-              {{ (book as Book).durChapterIndex ? '继续阅读' : '开始阅读' }}
+              {{ opening ? '正在打开...' : ((displayBook as Book).durChapterIndex ? '继续阅读' : '开始阅读') }}
+            </button>
+            <button v-if="!isOnShelf" class="action-btn" type="button" :disabled="addingToShelf" @click="addToShelf">
+              {{ addingToShelf ? '加入中...' : '加入书架' }}
             </button>
             <button class="action-btn" @click="openAiBook">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18">
@@ -103,7 +112,8 @@
 <script setup lang="ts">
 import { ref, watch, computed } from 'vue'
 import { useRouter } from 'vue-router'
-import { getCoverUrl, getChapterList } from '../api/bookshelf'
+import { getBookInfo, getCoverUrl, getChapterList, saveBook } from '../api/bookshelf'
+import { useAppStore } from '../stores/app'
 import { useBookshelfStore } from '../stores/bookshelf'
 import { useReaderStore } from '../stores/reader'
 import type { Book, SearchBook, BookChapter } from '../types'
@@ -118,17 +128,42 @@ const emit = defineEmits<{
 }>()
 
 const router = useRouter()
+const appStore = useAppStore()
 const readerStore = useReaderStore()
 const shelfStore = useBookshelfStore()
 
 const coverFailed = ref(false)
 const chapters = ref<BookChapter[]>([])
 const chaptersLoading = ref(false)
+const chaptersError = ref('')
 const showAllChapters = ref(false)
+const enrichedInfo = ref<Book | null>(null)
+const opening = ref(false)
+const addingToShelf = ref(false)
+
+const displayBook = computed<Book | SearchBook>(() => {
+  const base = props.book as Book
+  if (!enrichedInfo.value) return base
+  return {
+    ...base,
+    name: base.name || enrichedInfo.value.name,
+    author: base.author || enrichedInfo.value.author,
+    intro: base.intro || enrichedInfo.value.intro,
+    coverUrl: base.coverUrl || enrichedInfo.value.coverUrl,
+    kind: base.kind || enrichedInfo.value.kind,
+    tocUrl: base.tocUrl || enrichedInfo.value.tocUrl,
+    originName: base.originName || enrichedInfo.value.originName,
+  }
+})
+
+const isOnShelf = computed(() => {
+  if (!props.book) return false
+  return shelfStore.books.some((item) => item.bookUrl === props.book?.bookUrl)
+})
 
 const coverSrc = computed(() => {
   if (coverFailed.value || !props.book) return ''
-  const url = (props.book as Book).customCoverUrl || props.book.coverUrl
+  const url = (displayBook.value as Book).customCoverUrl || displayBook.value.coverUrl
   return url ? getCoverUrl(url) : ''
 })
 
@@ -137,23 +172,42 @@ const displayChapters = computed(() => {
   return chapters.value.slice(0, 50)
 })
 
+async function loadBookDetails() {
+  if (!props.book) return
+  const b = props.book as Book
+  chaptersLoading.value = true
+  chaptersError.value = ''
+  const needInfo = !b.intro || !b.coverUrl || !b.author
+  try {
+    const [chapterList, info] = await Promise.all([
+      getChapterList({
+        bookUrl: b.bookUrl,
+        bookSourceUrl: b.origin,
+      }),
+      needInfo ? getBookInfo(b.bookUrl, b.origin).catch(() => null) : Promise.resolve(null),
+    ])
+    if (info) {
+      enrichedInfo.value = info
+    }
+    chapters.value = chapterList
+    if (!chapterList.length) {
+      chaptersError.value = '未能解析到章节目录'
+    }
+  } catch (e: unknown) {
+    chapters.value = []
+    chaptersError.value = (e as Error).message || '加载目录失败'
+  } finally {
+    chaptersLoading.value = false
+  }
+}
+
 watch(() => props.modelValue, async (visible) => {
   if (visible && props.book) {
     coverFailed.value = false
     showAllChapters.value = false
+    enrichedInfo.value = null
     chapters.value = []
-    chaptersLoading.value = true
-    try {
-      const b = props.book as Book
-      chapters.value = await getChapterList({
-        bookUrl: b.bookUrl,
-        bookSourceUrl: b.origin,
-      })
-    } catch {
-      chapters.value = []
-    } finally {
-      chaptersLoading.value = false
-    }
+    await loadBookDetails()
   }
 })
 
@@ -161,24 +215,72 @@ function close() {
   emit('update:modelValue', false)
 }
 
+async function addToShelf() {
+  if (!props.book || addingToShelf.value) return
+  addingToShelf.value = true
+  try {
+    const b = displayBook.value as Book
+    await saveBook({
+      name: b.name,
+      author: b.author,
+      bookUrl: b.bookUrl,
+      origin: b.origin,
+      coverUrl: b.coverUrl,
+      intro: b.intro,
+      kind: b.kind,
+      tocUrl: b.tocUrl,
+    })
+    appStore.showToast(`"${b.name}" 已加入书架`, 'success')
+    await shelfStore.fetchBooks().catch(() => undefined)
+  } catch (e: unknown) {
+    appStore.showToast((e as Error).message || '加入书架失败', 'error')
+  } finally {
+    addingToShelf.value = false
+  }
+}
+
 async function startReading() {
-  if (!props.book) return
-  const b = props.book as Book
-  await shelfStore.moveBookToFront(b.bookUrl).catch(() => undefined)
-  await readerStore.loadBook(b)
-  await readerStore.loadChapter(b.durChapterIndex || 0)
-  close()
-  router.push('/reader')
+  if (!props.book || opening.value) return
+  const b = displayBook.value as Book
+  opening.value = true
+  try {
+    await shelfStore.moveBookToFront(b.bookUrl).catch(() => undefined)
+    await readerStore.loadBook(b)
+    if (!readerStore.chapters.length) {
+      appStore.showToast('未能从该书源解析到章节目录', 'warning')
+      return
+    }
+    const targetIndex = Math.max(0, Math.min(b.durChapterIndex || 0, readerStore.chapters.length - 1))
+    await readerStore.loadChapter(targetIndex)
+    close()
+    router.push('/reader')
+  } catch (e: unknown) {
+    appStore.showToast((e as Error).message || '打开书籍失败', 'error')
+  } finally {
+    opening.value = false
+  }
 }
 
 async function readChapter(index: number) {
-  if (!props.book) return
-  const b = props.book as Book
-  await shelfStore.moveBookToFront(b.bookUrl).catch(() => undefined)
-  await readerStore.loadBook(b)
-  await readerStore.loadChapter(index)
-  close()
-  router.push('/reader')
+  if (!props.book || opening.value) return
+  const b = displayBook.value as Book
+  opening.value = true
+  try {
+    await shelfStore.moveBookToFront(b.bookUrl).catch(() => undefined)
+    await readerStore.loadBook(b)
+    if (!readerStore.chapters.length) {
+      appStore.showToast('未能从该书源解析到章节目录', 'warning')
+      return
+    }
+    const targetIndex = Math.max(0, Math.min(index, readerStore.chapters.length - 1))
+    await readerStore.loadChapter(targetIndex)
+    close()
+    router.push('/reader')
+  } catch (e: unknown) {
+    appStore.showToast((e as Error).message || '加载章节失败', 'error')
+  } finally {
+    opening.value = false
+  }
 }
 
 function openAiBook() {
@@ -425,7 +527,8 @@ function openAiBook() {
   background: var(--color-primary-bg);
 }
 
-.chapter-loading {
+.chapter-loading,
+.chapter-error {
   display: flex;
   align-items: center;
   justify-content: center;
@@ -433,6 +536,18 @@ function openAiBook() {
   padding: var(--space-6);
   color: var(--color-text-tertiary);
   font-size: var(--text-sm);
+}
+
+.chapter-error {
+  color: var(--color-danger);
+}
+
+.retry-inline-btn {
+  padding: 4px 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-border);
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
 }
 
 .loading-spinner {

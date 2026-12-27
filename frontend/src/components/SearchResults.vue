@@ -1,5 +1,5 @@
 <template>
-  <div class="search-results">
+  <div ref="containerRef" class="search-results" @scroll="handleScroll">
     <div class="search-header">
       <h2>
         搜索 "{{ searchKey }}"
@@ -13,7 +13,7 @@
         <button v-if="isSearching" type="button" class="action-btn stop" @click="stopSearch">
           停止搜索
         </button>
-        <button v-else-if="searchKey" type="button" class="action-btn" @click="doSearch(searchKey)">
+        <button v-else-if="searchKey" type="button" class="action-btn" @click="retrySearch">
           重新搜索
         </button>
         <button class="back-btn" @click="$emit('back')">
@@ -93,13 +93,12 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useBookshelfStore } from '../stores/bookshelf'
 import { useReaderStore } from '../stores/reader'
 import { useAppStore } from '../stores/app'
 import { useSourceStore } from '../stores/source'
-import { searchBookMultiSSE } from '../api/search'
 import { saveBook } from '../api/bookshelf'
 import { aggregateSearchResults, rankSearchResults } from '../utils/searchResultRanking'
 import BookGrid from './BookGrid.vue'
@@ -122,14 +121,15 @@ const {
   searchScope,
   searchGroup: selectedGroup,
   searchSourceUrl: selectedSourceUrl,
+  searchSearchedCount: searchedCount,
+  searchTotalSources: totalSources,
+  searchAggregateSameBook: aggregateSameBook,
 } = storeToRefs(shelfStore)
 
-let eventSource: EventSource | null = null
+const containerRef = ref<HTMLElement | null>(null)
 const showBookDetail = ref(false)
 const selectedBook = ref<Book | SearchBook | null>(null)
-const aggregateSameBook = ref(true)
-const searchedCount = ref(0)
-const totalSources = ref(0)
+const openingBookUrl = ref('')
 
 const progressText = computed(() => {
   if (totalSources.value > 0) {
@@ -174,16 +174,22 @@ const displayResults = computed(() => {
   return ranked
 })
 
-function closeEventSource() {
-  if (eventSource) {
-    eventSource.close()
-    eventSource = null
+function handleScroll() {
+  if (containerRef.value) {
+    shelfStore.searchScrollTop = containerRef.value.scrollTop
   }
 }
 
 function stopSearch() {
-  closeEventSource()
-  shelfStore.isSearching = false
+  shelfStore.stopSearch()
+}
+
+function retrySearch() {
+  ensureSearchSelection()
+  shelfStore.executeSearch({
+    force: true,
+    onErrorMessage: (message) => appStore.showToast(message, 'warning'),
+  })
 }
 
 function ensureSearchSelection() {
@@ -201,100 +207,13 @@ function ensureSearchSelection() {
   }
 }
 
-function doSearch(key: string) {
-  closeEventSource()
-  searchedCount.value = 0
-  totalSources.value = 0
-
-  if (searchScope.value === 'group' && !selectedGroup.value) {
-    shelfStore.searchResults = []
-    shelfStore.isSearching = false
-    return
-  }
-
-  if (searchScope.value === 'source' && !selectedSourceUrl.value) {
-    shelfStore.searchResults = []
-    shelfStore.isSearching = false
-    return
-  }
-
-  shelfStore.searchResults = []
-  shelfStore.isSearching = true
-
-  const stream = searchBookMultiSSE({
-    key,
-    concurrentCount: 24,
-    prioritizeExact: searchScope.value !== 'source',
-    bookSourceGroup: searchScope.value === 'group' ? selectedGroup.value : undefined,
-    bookSourceUrl: searchScope.value === 'source' ? selectedSourceUrl.value : undefined,
-  })
-  eventSource = stream
-
-  stream.onmessage = (event) => {
-    if (eventSource !== stream) return
-    try {
-      const data = JSON.parse(event.data)
-      if (typeof data.searchedCount === 'number') searchedCount.value = data.searchedCount
-      if (typeof data.totalSources === 'number') totalSources.value = data.totalSources
-      if (data.data && Array.isArray(data.data) && data.data.length > 0) {
-        const existing = new Set(shelfStore.searchResults.map((r) => `${r.origin}::${r.bookUrl}`))
-        const newBooks = data.data.filter((book: SearchBook) => {
-          const identity = `${book.origin}::${book.bookUrl}`
-          if (existing.has(identity)) return false
-          existing.add(identity)
-          return true
-        })
-        if (newBooks.length > 0) {
-          shelfStore.searchResults = [...shelfStore.searchResults, ...newBooks]
-        }
-      }
-    } catch { /* skip */ }
-  }
-
-  stream.addEventListener('end', (event) => {
-    if (eventSource !== stream) return
-    try {
-      const data = JSON.parse((event as MessageEvent).data || '{}')
-      if (typeof data.searchedCount === 'number') searchedCount.value = data.searchedCount
-      if (typeof data.totalSources === 'number') totalSources.value = data.totalSources
-    } catch { /* ignore */ }
-    shelfStore.isSearching = false
-    closeEventSource()
-  })
-
-  stream.addEventListener('error', (event) => {
-    if (eventSource !== stream) return
-    const rawData = (event as MessageEvent).data
-    if (typeof rawData === 'string' && rawData.trim()) {
-      try {
-        const parsed = JSON.parse(rawData) as { errorMsg?: string }
-        if (parsed.errorMsg) {
-          appStore.showToast(parsed.errorMsg, 'warning')
-        }
-      } catch { /* ignore */ }
-    }
-    shelfStore.isSearching = false
-    closeEventSource()
-  })
-
-  stream.onerror = () => {
-    if (eventSource !== stream) return
-    shelfStore.isSearching = false
-    closeEventSource()
-  }
-}
-
 watch(
   [() => shelfStore.searchKey, searchNonce, searchScope, selectedGroup, selectedSourceUrl],
-  ([key]) => {
+  () => {
     ensureSearchSelection()
-    if (key) {
-      doSearch(key)
-    } else {
-      closeEventSource()
-      shelfStore.searchResults = []
-      shelfStore.isSearching = false
-    }
+    shelfStore.executeSearch({
+      onErrorMessage: (message) => appStore.showToast(message, 'warning'),
+    })
   },
   { immediate: true }
 )
@@ -308,18 +227,35 @@ onMounted(async () => {
     await sourceStore.fetchSources().catch(() => undefined)
   }
   ensureSearchSelection()
+  await nextTick()
+  if (containerRef.value && shelfStore.searchScrollTop > 0) {
+    containerRef.value.scrollTop = shelfStore.searchScrollTop
+  }
 })
 
-onUnmounted(() => {
-  closeEventSource()
+onBeforeUnmount(() => {
+  handleScroll()
 })
 
 async function handleBookClick(book: Book | SearchBook) {
   const b = book as Book
-  if (b.origin && b.bookUrl) {
+  if (!b.origin || !b.bookUrl) return
+  if (openingBookUrl.value === b.bookUrl) return
+
+  openingBookUrl.value = b.bookUrl
+  try {
     await readerStore.loadBook(b)
-    await readerStore.loadChapter(b.durChapterIndex || 0)
+    if (!readerStore.chapters.length) {
+      appStore.showToast('未能从该书源解析到章节目录，请尝试其他书源', 'warning')
+      return
+    }
+    const targetIndex = Math.max(0, Math.min(b.durChapterIndex || 0, readerStore.chapters.length - 1))
+    await readerStore.loadChapter(targetIndex)
     router.push('/reader')
+  } catch (e: unknown) {
+    appStore.showToast((e as Error).message || '打开书籍失败，请尝试切换书源', 'error')
+  } finally {
+    openingBookUrl.value = ''
   }
 }
 

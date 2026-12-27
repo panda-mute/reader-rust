@@ -89,6 +89,7 @@
       v-model:remote-url="remoteUrl"
       :visible="subscriptionPanelVisible"
       :subscriptions="subscriptions"
+      :syncing="syncingRemote"
       @sync="importRemoteSource"
       @save="saveSubscription"
       @sync-subscription="syncSubscription"
@@ -139,6 +140,7 @@ import {
   getBookSourceGroups,
   getBookSourceStats,
   getVisibleSelection,
+  splitBookSourceGroups,
   toBookSourceDeletePayload,
 } from '../utils/sourceSelection'
 import { appendAuthQueryParams } from '../utils/secureAccess'
@@ -177,6 +179,7 @@ const selectedSourceUrls = ref(new Set<string>())
 
 const subscriptionPanelVisible = ref(false)
 const remoteUrl = ref('')
+const syncingRemote = ref(false)
 const subscriptions = ref<SourceSubscription[]>(loadSubscriptions())
 
 const editingSource = ref<BookSource | null>(null)
@@ -398,11 +401,7 @@ function pruneSelection() {
 }
 
 function hasSourceGroup(source: BookSource, groupName: string) {
-  return (source.bookSourceGroup || '')
-    .split(/[,;；、]/)
-    .map((group) => group.trim())
-    .filter(Boolean)
-    .includes(groupName)
+  return splitBookSourceGroups(source.bookSourceGroup).includes(groupName)
 }
 
 function createSource() {
@@ -514,12 +513,14 @@ async function handleFileImport(event: Event) {
 }
 
 async function importRemoteSource() {
-  if (!remoteUrl.value) {
+  if (syncingRemote.value) return
+  if (!remoteUrl.value.trim()) {
     appStore.showToast('请输入远程书源链接', 'warning')
     return
   }
+  syncingRemote.value = true
   try {
-    const raw = await readRemoteSourceFile(remoteUrl.value)
+    const raw = await readRemoteSourceFile(remoteUrl.value.trim())
     const parsed = raw.flatMap((item) => {
       try {
         const value = JSON.parse(item)
@@ -532,11 +533,13 @@ async function importRemoteSource() {
       throw new Error('远程书源文件为空或格式错误')
     }
     await saveBookSources(parsed)
-    touchSubscription(remoteUrl.value)
+    touchSubscription(remoteUrl.value.trim())
     appStore.showToast(`成功同步 ${parsed.length} 个书源`, 'success')
     await loadSources()
   } catch (e: unknown) {
     appStore.showToast((e as Error).message || '远程同步失败', 'error')
+  } finally {
+    syncingRemote.value = false
   }
 }
 

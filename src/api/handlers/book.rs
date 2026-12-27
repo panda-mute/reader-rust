@@ -608,15 +608,17 @@ pub async fn get_chapter_list(
         req.book_url.as_deref().or(req.toc_url.as_deref()),
     )
     .await?;
-    let toc_url = if let Some(u) = req.toc_url {
-        repair_encoded_url(&u)
+    let (toc_url, reused_response) = if let Some(u) = req.toc_url {
+        (repair_encoded_url(&u), None)
     } else if let Some(book_url) = req.book_url {
         let book_url = repair_encoded_url(&book_url);
-        let book = state
+        let (book, fetched) = state
             .book_service
-            .get_book_info(&user_ns, &source, &book_url)
+            .get_book_info_with_response(&user_ns, &source, &book_url)
             .await?;
-        repair_encoded_url(book.toc_url.as_deref().unwrap_or(&book_url))
+        let resolved_toc = repair_encoded_url(book.toc_url.as_deref().unwrap_or(&book_url));
+        let can_reuse = resolved_toc == book_url || resolved_toc == fetched.url;
+        (resolved_toc, if can_reuse { Some(fetched) } else { None })
     } else {
         return Err(AppError::BadRequest(
             "tocUrl or bookUrl required".to_string(),
@@ -645,11 +647,40 @@ pub async fn get_chapter_list(
         }
     }
 
-    // Get first page of chapters
-    let (chapters, pagination) = state
-        .book_service
-        .get_chapter_list_first_page(&user_ns, &source, &toc_url)
-        .await?;
+    // Get first page of chapters (reusing detail page HTML when tocUrl == bookUrl)
+    let (mut chapters, pagination) = if let Some(fetched) = reused_response {
+        state
+            .book_service
+            .parse_chapter_list_first_page_from_response(&user_ns, &source, &toc_url, fetched)
+            .await?
+    } else {
+        state
+            .book_service
+            .get_chapter_list_first_page(&user_ns, &source, &toc_url)
+            .await?
+    };
+
+    // On explicit refresh, fetch remaining pages synchronously so user immediately gets the full TOC
+    if do_refresh && !pagination.pending_urls.is_empty() {
+        if let Ok(remaining) = state
+            .book_service
+            .fetch_remaining_chapters(pagination)
+            .await
+        {
+            let start_idx = chapters.len() as i32;
+            for (i, mut ch) in remaining.into_iter().enumerate() {
+                ch.index = start_idx + i as i32;
+                chapters.push(ch);
+            }
+        }
+        let _ = state
+            .book_service
+            .save_chapter_list_cache(&user_ns, &toc_url, &chapters)
+            .await;
+        return Ok(Json(ApiResponse::ok(
+            serde_json::to_value(chapters).unwrap_or_default(),
+        )));
+    }
 
     // Save first page to cache immediately
     let _ = state
@@ -2015,7 +2046,15 @@ pub async fn search_book_multi_sse(
                 let k = key.clone();
                 let user_ns_value = user_ns.clone();
                 tasks.spawn(async move {
-                    let res = svc.search_book(&user_ns_value, &source, &k, 1).await;
+                    let res = match tokio::time::timeout(
+                        std::time::Duration::from_secs(15),
+                        svc.search_book(&user_ns_value, &source, &k, 1),
+                    )
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(_) => Err(AppError::BadRequest("search timeout".to_string())),
+                    };
                     (cur_idx, source.book_source_name, res)
                 });
                 continue;
@@ -2533,9 +2572,15 @@ pub async fn get_available_book_source_sse(
                 let target_author = book.author.clone();
                 let user_ns_value = user_ns.clone();
                 tasks.spawn(async move {
-                    let res = svc
-                        .search_book(&user_ns_value, &source, &target_name, 1)
-                        .await;
+                    let res = match tokio::time::timeout(
+                        std::time::Duration::from_secs(15),
+                        svc.search_book(&user_ns_value, &source, &target_name, 1),
+                    )
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(_) => Err(AppError::BadRequest("search timeout".to_string())),
+                    };
                     (source_index as i32, res, target_name, target_author)
                 });
                 next_index += 1;

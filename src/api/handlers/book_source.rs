@@ -229,7 +229,7 @@ pub async fn get_explore_kinds(
             .ok_or_else(|| AppError::NotFound("bookSource not found".to_string()))?
     };
 
-    let kinds = state.book_service.explore_kinds(&source)?;
+    let kinds = state.book_service.explore_kinds_async(&source).await?;
     Ok(Json(ApiResponse::ok(
         serde_json::to_value(kinds).unwrap_or_default(),
     )))
@@ -996,29 +996,62 @@ pub async fn delete_all_book_sources(
     Ok(Json(ApiResponse::ok(serde_json::json!({"deleted": true}))))
 }
 
+fn extract_sources_from_array(items: &[serde_json::Value]) -> Vec<BookSource> {
+    let mut out = Vec::with_capacity(items.len());
+    for value in items {
+        match book_source_from_value(value.clone()) {
+            Ok(mut source) => {
+                source.book_source_url = normalize_source_url(&source.book_source_url);
+                source.book_source_name = source.book_source_name.trim().to_string();
+                if !source.book_source_url.is_empty() {
+                    if source.book_source_name.is_empty() {
+                        source.book_source_name = source.book_source_url.clone();
+                    }
+                    out.push(source);
+                }
+            }
+            Err(err) => {
+                tracing::warn!("skipping invalid book source entry during import: {}", err);
+            }
+        }
+    }
+    out
+}
+
 fn extract_sources(payload: serde_json::Value) -> Result<Vec<BookSource>, AppError> {
     if let Some(items) = payload.as_array() {
-        return items
-            .iter()
-            .cloned()
-            .map(|value| {
-                book_source_from_value(value).map_err(|e| AppError::BadRequest(e.to_string()))
-            })
-            .collect();
+        let sources = extract_sources_from_array(items);
+        if !sources.is_empty() {
+            return Ok(sources);
+        }
+        return Err(AppError::BadRequest(
+            "no valid book sources found in array".to_string(),
+        ));
     }
     if let Some(obj) = payload.as_object() {
-        for key in ["bookSourceList", "bookSources", "data", "sources"] {
+        for key in ["bookSourceList", "bookSources", "data", "sources", "items"] {
             if let Some(v) = obj.get(key) {
                 if let Some(items) = v.as_array() {
-                    return items
-                        .iter()
-                        .cloned()
-                        .map(|value| {
-                            book_source_from_value(value)
-                                .map_err(|e| AppError::BadRequest(e.to_string()))
-                        })
-                        .collect();
+                    let sources = extract_sources_from_array(items);
+                    if !sources.is_empty() {
+                        return Ok(sources);
+                    }
                 }
+            }
+        }
+        if obj.contains_key("bookSourceUrl")
+            || obj.contains_key("bookSourceName")
+            || obj.contains_key("ruleSearchUrl")
+        {
+            let mut source = book_source_from_value(payload)
+                .map_err(|e| AppError::BadRequest(e.to_string()))?;
+            source.book_source_url = normalize_source_url(&source.book_source_url);
+            source.book_source_name = source.book_source_name.trim().to_string();
+            if !source.book_source_url.is_empty() {
+                if source.book_source_name.is_empty() {
+                    source.book_source_name = source.book_source_url.clone();
+                }
+                return Ok(vec![source]);
             }
         }
     }
@@ -1032,39 +1065,259 @@ pub struct RemoteSourceParam {
     url: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YioveCatalogQuery {
+    kind: Option<String>,
+    page: Option<u32>,
+    #[serde(alias = "page_size")]
+    page_size: Option<u32>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum YioveImportTarget {
+    DirectImportUrl(String),
+    CollectionsPage { page: u32, page_size: u32 },
+}
+
+const YIOVE_API_BASE: &str = "https://shuyuan-api.yiove.com";
+
+fn resolve_yiove_import_target(raw_url: &str) -> Option<YioveImportTarget> {
+    let parsed = Url::parse(raw_url.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host != "shuyuan.yiove.com" && host != "www.shuyuan.yiove.com" {
+        return None;
+    }
+
+    let path = parsed.path().trim_matches('/');
+    let query_map: std::collections::HashMap<String, String> =
+        parsed.query_pairs().into_owned().collect();
+    let page = query_map
+        .get("page")
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let page_size = query_map
+        .get("page_size")
+        .or_else(|| query_map.get("pageSize"))
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(20)
+        .clamp(1, 100);
+
+    if path == "book-sources" {
+        return Some(YioveImportTarget::DirectImportUrl(format!(
+            "{}/import/book-sources/{}-{}",
+            YIOVE_API_BASE, page, page_size
+        )));
+    }
+    if let Some(id) = path.strip_prefix("book-source/") {
+        let id = id.trim_matches('/');
+        if !id.is_empty() {
+            return Some(YioveImportTarget::DirectImportUrl(format!(
+                "{}/import/book-source/{}",
+                YIOVE_API_BASE, id
+            )));
+        }
+    }
+    if let Some(id) = path.strip_prefix("book-source-collection/") {
+        let id = id.trim_matches('/');
+        if !id.is_empty() {
+            return Some(YioveImportTarget::DirectImportUrl(format!(
+                "{}/import/book-source-collection/{}",
+                YIOVE_API_BASE, id
+            )));
+        }
+    }
+    if path == "book-source-collections" {
+        return Some(YioveImportTarget::CollectionsPage { page, page_size });
+    }
+    None
+}
+
+fn build_remote_source_client() -> Result<reqwest::Client, AppError> {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+        .danger_accept_invalid_certs(true)
+        .build()
+        .map_err(|e| AppError::Internal(e.into()))
+}
+
+async fn fetch_yiove_collections_sources(
+    client: &reqwest::Client,
+    page: u32,
+    page_size: u32,
+) -> Result<Vec<BookSource>, AppError> {
+    let list_url = format!(
+        "{}/shuyuan/book-source-collections?page={}&page_size={}",
+        YIOVE_API_BASE, page, page_size
+    );
+    let list_text = client
+        .get(&list_url)
+        .send()
+        .await
+        .map_err(|e| AppError::BadRequest(format!("获取 Yiove 书源合集列表失败: {}", e)))?
+        .text()
+        .await
+        .map_err(|e| AppError::BadRequest(format!("读取 Yiove 书源合集列表失败: {}", e)))?;
+
+    let list_json: serde_json::Value = serde_json::from_str(&list_text)
+        .map_err(|_| AppError::BadRequest("Yiove 书源合集列表返回格式无效".to_string()))?;
+    let items = list_json
+        .get("items")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| AppError::BadRequest("Yiove 书源合集列表为空".to_string()))?;
+
+    let ids: Vec<String> = items
+        .iter()
+        .filter_map(|item| item.get("id").and_then(|v| v.as_str()).map(str::to_string))
+        .collect();
+
+    let permits = Arc::new(Semaphore::new(6));
+    let mut tasks = JoinSet::new();
+    for id in ids {
+        let permit = permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+        let client = client.clone();
+        tasks.spawn(async move {
+            let _permit = permit;
+            let url = format!("{}/import/book-source-collection/{}", YIOVE_API_BASE, id);
+            let res = client.get(&url).send().await.ok()?;
+            if !res.status().is_success() {
+                return None;
+            }
+            let text = res.text().await.ok()?;
+            let value = serde_json::from_str::<serde_json::Value>(&text).ok()?;
+            extract_sources(value).ok()
+        });
+    }
+
+    let mut merged = Vec::new();
+    let mut seen_urls = HashSet::new();
+    while let Some(res) = tasks.join_next().await {
+        if let Ok(Some(sources)) = res {
+            for source in sources {
+                if seen_urls.insert(source.book_source_url.clone()) {
+                    merged.push(source);
+                }
+            }
+        }
+    }
+
+    if merged.is_empty() {
+        return Err(AppError::BadRequest(
+            "未能从 Yiove 书源合集页面解析到可用书源".to_string(),
+        ));
+    }
+    Ok(merged)
+}
+
+pub async fn get_yiove_catalog(
+    Query(q): Query<YioveCatalogQuery>,
+) -> Result<Json<ApiResponse<serde_json::Value>>, AppError> {
+    let kind = q.kind.as_deref().unwrap_or("collections");
+    let page = q.page.unwrap_or(1).max(1);
+    let page_size = q.page_size.unwrap_or(20).clamp(1, 50);
+
+    let endpoint = match kind {
+        "sources" | "book-sources" => format!(
+            "{}/shuyuan/book-sources?page={}&page_size={}",
+            YIOVE_API_BASE, page, page_size
+        ),
+        _ => format!(
+            "{}/shuyuan/book-source-collections?page={}&page_size={}",
+            YIOVE_API_BASE, page, page_size
+        ),
+    };
+
+    let client = build_remote_source_client()?;
+    let resp = client
+        .get(&endpoint)
+        .send()
+        .await
+        .map_err(|e| AppError::BadRequest(format!("请求 Yiove 书源仓库失败: {}", e)))?;
+    if !resp.status().is_success() {
+        return Err(AppError::BadRequest(format!(
+            "Yiove 书源仓库返回 HTTP {}",
+            resp.status().as_u16()
+        )));
+    }
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| AppError::BadRequest(format!("读取 Yiove 响应失败: {}", e)))?;
+    let mut data: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|_| AppError::BadRequest("Yiove 书源仓库返回格式无效".to_string()))?;
+
+    if let Some(items) = data.get_mut("items").and_then(|v| v.as_array_mut()) {
+        for item in items.iter_mut() {
+            if let Some(obj) = item.as_object_mut() {
+                if let Some(id) = obj.get("id").and_then(|v| v.as_str()).map(str::to_string) {
+                    let import_url = if kind == "sources" || kind == "book-sources" {
+                        format!("{}/import/book-source/{}", YIOVE_API_BASE, id)
+                    } else {
+                        format!("{}/import/book-source-collection/{}", YIOVE_API_BASE, id)
+                    };
+                    obj.insert("importUrl".to_string(), serde_json::Value::String(import_url));
+                }
+            }
+        }
+    }
+
+    Ok(Json(ApiResponse::ok(data)))
+}
+
 pub async fn read_remote_source_file(
     Json(param): Json<RemoteSourceParam>,
 ) -> Result<Json<ApiResponse<Vec<String>>>, AppError> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-        .danger_accept_invalid_certs(true)
-        .build()
-        .map_err(|e| AppError::Internal(e.into()))?;
+    let client = build_remote_source_client()?;
 
-    let text = client
-        .get(&param.url)
-        .send()
-        .await
-        .map_err(|e| {
-            tracing::error!("Failed to fetch remote source from {}: {:?}", param.url, e);
-            AppError::BadRequest(format!("网络请求失败: {}", e))
-        })?
-        .text()
-        .await
-        .map_err(|e| AppError::BadRequest(format!("读取响应失败: {}", e)))?;
+    let sources = match resolve_yiove_import_target(&param.url) {
+        Some(YioveImportTarget::CollectionsPage { page, page_size }) => {
+            fetch_yiove_collections_sources(&client, page, page_size).await?
+        }
+        Some(YioveImportTarget::DirectImportUrl(api_url)) => {
+            let text = client
+                .get(&api_url)
+                .send()
+                .await
+                .map_err(|e| {
+                    tracing::error!("Failed to fetch Yiove remote source from {}: {:?}", api_url, e);
+                    AppError::BadRequest(format!("网络请求失败: {}", e))
+                })?
+                .text()
+                .await
+                .map_err(|e| AppError::BadRequest(format!("读取响应失败: {}", e)))?;
 
-    println!("DEBUG: remote source file length: {}", text.len());
-    println!(
-        "DEBUG: remote source file preview: {}",
-        &text.chars().take(500).collect::<String>()
-    );
+            serde_json::from_str::<serde_json::Value>(&text)
+                .map_err(|_| AppError::BadRequest("invalid book sources json format".to_string()))
+                .and_then(extract_sources)?
+        }
+        None => {
+            let text = client
+                .get(param.url.trim())
+                .send()
+                .await
+                .map_err(|e| {
+                    tracing::error!("Failed to fetch remote source from {}: {:?}", param.url, e);
+                    AppError::BadRequest(format!("网络请求失败: {}", e))
+                })?
+                .text()
+                .await
+                .map_err(|e| AppError::BadRequest(format!("读取响应失败: {}", e)))?;
 
-    let sources: Vec<BookSource> = serde_json::from_str::<serde_json::Value>(&text)
-        .map_err(|_| AppError::BadRequest("invalid book sources json format".to_string()))
-        .and_then(extract_sources)?;
+            tracing::debug!("remote source file length: {}", text.len());
 
-    println!("DEBUG: parsed {} book sources", sources.len());
+            serde_json::from_str::<serde_json::Value>(&text)
+                .map_err(|_| AppError::BadRequest("invalid book sources json format".to_string()))
+                .and_then(extract_sources)?
+        }
+    };
+
+    tracing::debug!("parsed {} book sources from {}", sources.len(), param.url);
 
     // Return as array of JSON strings (frontend expects each item to be a JSON string)
     let json_str = serde_json::to_string(&sources)
@@ -1140,5 +1393,64 @@ mod tests {
         let err = normalize_requested_source_urls(Some(&urls)).unwrap_err();
 
         assert!(matches!(err, AppError::BadRequest(message) if message.contains("100")));
+    }
+
+    #[test]
+    fn resolves_yiove_web_urls_to_api_targets() {
+        assert_eq!(
+            resolve_yiove_import_target(
+                "https://shuyuan.yiove.com/book-sources?page=1&page_size=20"
+            ),
+            Some(YioveImportTarget::DirectImportUrl(
+                "https://shuyuan-api.yiove.com/import/book-sources/1-20".to_string()
+            ))
+        );
+        assert_eq!(
+            resolve_yiove_import_target(
+                "https://shuyuan.yiove.com/book-source-collections?page=2&page_size=20"
+            ),
+            Some(YioveImportTarget::CollectionsPage {
+                page: 2,
+                page_size: 20
+            })
+        );
+        assert_eq!(
+            resolve_yiove_import_target(
+                "https://shuyuan.yiove.com/book-source-collection/abc-123"
+            ),
+            Some(YioveImportTarget::DirectImportUrl(
+                "https://shuyuan-api.yiove.com/import/book-source-collection/abc-123".to_string()
+            ))
+        );
+        assert_eq!(
+            resolve_yiove_import_target("https://shuyuan.yiove.com/book-source/def-456"),
+            Some(YioveImportTarget::DirectImportUrl(
+                "https://shuyuan-api.yiove.com/import/book-source/def-456".to_string()
+            ))
+        );
+        assert_eq!(
+            resolve_yiove_import_target("https://example.com/sources.json"),
+            None
+        );
+    }
+
+    #[test]
+    fn extract_sources_supports_single_object_and_skips_bad_entries() {
+        let single = serde_json::json!({
+            "bookSourceName": "Single",
+            "bookSourceUrl": "https://single.example"
+        });
+        let list = extract_sources(single).expect("single source object");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].book_source_name, "Single");
+
+        let mixed = serde_json::json!([
+            { "bookSourceName": "Valid", "bookSourceUrl": "https://valid.example" },
+            { "bookSourceName": "MissingUrl", "bookSourceUrl": "" },
+            "not-an-object"
+        ]);
+        let list = extract_sources(mixed).expect("mixed array");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].book_source_url, "https://valid.example");
     }
 }

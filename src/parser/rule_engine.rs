@@ -7,7 +7,7 @@ use crate::parser::{
     js::{eval_js, eval_js_with_bindings, with_js_lib},
     jsonpath,
 };
-use crate::util::text::{apply_regex_replace, normalize_source_url};
+use crate::util::text::normalize_source_url;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::{json, Value};
@@ -176,16 +176,54 @@ impl RuleEngine {
         with_js_lib(source.js_lib.as_deref(), || {
             let rule = source.rule_book_info.clone().unwrap_or_default();
             let mut context = HashMap::new();
+            let (working_body, init_consumed) =
+                apply_init_rule(body, base_url, rule.init.as_deref(), &mut context);
 
-            let mode = self.detect_mode(rule.name.as_deref().unwrap_or(""), body);
+            let trimmed = working_body.trim();
+            if (trimmed.starts_with('{') || trimmed.starts_with('['))
+                && serde_json::from_str::<Value>(trimmed).is_ok()
+            {
+                if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                    let mut effective_rule = rule.clone();
+                    if init_consumed {
+                        effective_rule.init = None;
+                    }
+                    return parse_book_info_json(
+                        source,
+                        &v,
+                        base_url,
+                        &effective_rule,
+                        book_url,
+                        &mut context,
+                    );
+                }
+            }
+
+            let sample_rule = [
+                rule.name.as_deref(),
+                rule.author.as_deref(),
+                rule.toc_url.as_deref(),
+                rule.intro.as_deref(),
+                rule.cover_url.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .find(|r| !r.trim().is_empty())
+            .unwrap_or("");
+
+            let mode = self.detect_mode(sample_rule, &working_body);
+            let mut effective_rule = rule.clone();
+            if init_consumed {
+                effective_rule.init = None;
+            }
             match mode {
                 ParseMode::JsonPath => {
-                    if let Ok(v) = serde_json::from_str::<Value>(body) {
+                    if let Ok(v) = serde_json::from_str::<Value>(&working_body) {
                         return parse_book_info_json(
                             source,
                             &v,
                             base_url,
-                            &rule,
+                            &effective_rule,
                             book_url,
                             &mut context,
                         );
@@ -194,16 +232,23 @@ impl RuleEngine {
                 ParseMode::XPath => {
                     return parse_book_info_xpath(
                         source,
-                        body,
+                        &working_body,
                         base_url,
-                        &rule,
+                        &effective_rule,
                         book_url,
                         &mut context,
                     );
                 }
                 _ => {}
             }
-            parse_book_info_html(source, body, base_url, &rule, book_url, &mut context)
+            parse_book_info_html(
+                source,
+                &working_body,
+                base_url,
+                &effective_rule,
+                book_url,
+                &mut context,
+            )
         })
     }
 
@@ -219,40 +264,63 @@ impl RuleEngine {
             let (list_rule, reverse) =
                 normalize_list_rule(rule.chapter_list.as_deref().unwrap_or(""));
             let prepared_body = prepare_toc_body(body, base_url, &rule);
-            let mode = self.detect_mode(list_rule, &prepared_body);
-            let (mut chapters, next_urls) = match mode {
+            let (working_body, init_consumed) =
+                apply_init_rule(&prepared_body, base_url, rule.init.as_deref(), &mut context);
+            let mut effective_rule = rule.clone();
+            if init_consumed {
+                effective_rule.init = None;
+            }
+            let mode = self.detect_mode(list_rule, &working_body);
+            let (mut chapters, mut next_urls) = match mode {
                 ParseMode::JsonPath => parse_chapter_list_json(
-                    &prepared_body,
+                    &working_body,
                     base_url,
-                    &rule,
+                    &effective_rule,
                     list_rule,
                     &mut context,
                 ),
                 ParseMode::XPath => parse_chapter_list_xpath(
-                    &prepared_body,
+                    &working_body,
                     base_url,
-                    &rule,
+                    &effective_rule,
                     list_rule,
                     &mut context,
                 ),
                 ParseMode::Js => self.parse_chapter_list_js(
-                    &prepared_body,
+                    &working_body,
                     base_url,
-                    &rule,
+                    &effective_rule,
                     list_rule,
                     &mut context,
                 ),
-                ParseMode::Regex => {
-                    self.parse_chapter_list_regex(&prepared_body, base_url, &rule, list_rule)
-                }
-                ParseMode::Css => parse_chapter_list_html(
-                    &prepared_body,
+                ParseMode::Regex => self.parse_chapter_list_regex(
+                    &working_body,
                     base_url,
-                    &rule,
+                    &effective_rule,
+                    list_rule,
+                ),
+                ParseMode::Css => parse_chapter_list_html(
+                    &working_body,
+                    base_url,
+                    &effective_rule,
                     list_rule,
                     &mut context,
                 ),
             };
+            if next_urls.is_empty() {
+                if let Some(next_rule) = effective_rule
+                    .next_toc_url
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    next_urls = self.extract_next_toc_urls(
+                        &working_body,
+                        base_url,
+                        next_rule,
+                        &mut context,
+                    );
+                }
+            }
             apply_toc_format_js(&mut chapters, rule.format_js.as_deref(), base_url);
             if reverse {
                 chapters.reverse();
@@ -262,6 +330,106 @@ impl RuleEngine {
             }
             (chapters, next_urls)
         })
+    }
+
+    fn extract_next_toc_urls(
+        &self,
+        body: &str,
+        base_url: &str,
+        next_rule: &str,
+        ctx: &mut HashMap<String, String>,
+    ) -> Vec<String> {
+        let next_rule = next_rule.trim();
+        if next_rule.is_empty() {
+            return vec![];
+        }
+        let mode = self.detect_mode(next_rule, body);
+        let raw_urls: Vec<String> = match mode {
+            ParseMode::Js => {
+                let script = self.strip_mode_prefix(next_rule);
+                match eval_js(script, body, base_url) {
+                    Ok(res) => parse_url_list_output(&res),
+                    Err(_) => vec![],
+                }
+            }
+            ParseMode::JsonPath => {
+                let (pure_rule, regex_part, js_part) = split_rule_parts(next_rule);
+                let pure = self.strip_mode_prefix(&pure_rule);
+                let mut urls = if let Ok(v) = serde_json::from_str::<Value>(body) {
+                    jsonpath::jsonpath_query(&v, pure)
+                        .into_iter()
+                        .filter_map(|v| jsonpath::value_to_string(&v))
+                        .collect()
+                } else {
+                    vec![]
+                };
+                if let Some(script) = js_part {
+                    urls = urls
+                        .into_iter()
+                        .filter_map(|u| eval_js(script, &u, base_url).ok())
+                        .flat_map(|s| parse_url_list_output(&s))
+                        .collect();
+                }
+                if let Some(reg) = regex_part {
+                    urls = urls
+                        .into_iter()
+                        .map(|u| apply_legado_regex(&u, reg))
+                        .collect();
+                }
+                urls
+            }
+            ParseMode::XPath => {
+                let (pure_rule, regex_part, js_part) = split_rule_parts(next_rule);
+                let pure = self.strip_mode_prefix(&pure_rule);
+                let mut urls = html::select_xpath(body, pure);
+                if let Some(script) = js_part {
+                    urls = urls
+                        .into_iter()
+                        .filter_map(|u| eval_js(script, &u, base_url).ok())
+                        .flat_map(|s| parse_url_list_output(&s))
+                        .collect();
+                }
+                if let Some(reg) = regex_part {
+                    urls = urls
+                        .into_iter()
+                        .map(|u| apply_legado_regex(&u, reg))
+                        .collect();
+                }
+                urls
+            }
+            _ => {
+                let interpolated = interpolate_common_templates(next_rule, body, base_url, ctx);
+                let (pure_rule, regex_part, js_part) = split_rule_parts(&interpolated);
+                let pure = self.strip_mode_prefix(&pure_rule);
+                let doc = html::parse_document(body);
+                let mut urls = if pure.is_empty() {
+                    vec![body.to_string()]
+                } else {
+                    html::select_text_list(&doc, pure)
+                };
+                if let Some(script) = js_part {
+                    urls = urls
+                        .into_iter()
+                        .filter_map(|u| eval_js(script, &u, base_url).ok())
+                        .flat_map(|s| parse_url_list_output(&s))
+                        .collect();
+                }
+                if let Some(reg) = regex_part {
+                    urls = urls
+                        .into_iter()
+                        .map(|u| apply_legado_regex(&u, reg))
+                        .collect();
+                }
+                urls
+            }
+        };
+
+        raw_urls
+            .into_iter()
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+            .map(|u| resolve_url(base_url, &u))
+            .collect()
     }
 
     pub fn content(&self, source: &BookSource, body: &str, base_url: &str) -> String {
@@ -287,43 +455,56 @@ impl RuleEngine {
             }
 
             if let Some(content_rule) = rule.content.clone() {
-                if matches!(
+                let mut content = if matches!(
                     self.detect_mode(&content_rule, &content_body),
                     ParseMode::Js
                 ) {
                     let script = self.strip_mode_prefix(&content_rule);
-                    if let Ok(res) = eval_js(script, &content_body, base_url) {
-                        return res;
-                    }
-                }
+                    eval_js(script, &content_body, base_url).unwrap_or_default()
+                } else {
+                    let content_rule = self.process_inline_js(&content_rule, &content_body, base_url);
+                    let (pure_rule, inline_regex, trailing_js) = split_rule_parts(&content_rule);
+                    let mode = self.detect_mode(&pure_rule, &content_body);
+                    let mut extracted = match mode {
+                        ParseMode::JsonPath => {
+                            if let Ok(v) = serde_json::from_str::<Value>(&content_body) {
+                                jsonpath::jsonpath_first_string(
+                                    &v,
+                                    self.strip_mode_prefix(&pure_rule),
+                                )
+                                .unwrap_or_default()
+                            } else {
+                                String::new()
+                            }
+                        }
+                        ParseMode::XPath => {
+                            html::select_xpath(&content_body, self.strip_mode_prefix(&pure_rule))
+                                .join("\n")
+                        }
+                        _ => {
+                            let doc = html::parse_document(&content_body);
+                            let result =
+                                html::select_all_text(&doc, self.strip_mode_prefix(&pure_rule));
+                            result.unwrap_or_default()
+                        }
+                    };
 
-                let content_rule = self.process_inline_js(&content_rule, &content_body, base_url);
-
-                let mode = self.detect_mode(&content_rule, &content_body);
-                let mut content = match mode {
-                    ParseMode::JsonPath => {
-                        if let Ok(v) = serde_json::from_str::<Value>(&content_body) {
-                            jsonpath::jsonpath_first_string(
-                                &v,
-                                self.strip_mode_prefix(&content_rule),
-                            )
-                            .unwrap_or_default()
+                    if let Some(script) = trailing_js {
+                        let js_input = if pure_rule.trim().is_empty() {
+                            content_body.as_str()
                         } else {
-                            String::new()
+                            extracted.as_str()
+                        };
+                        if let Ok(res) = eval_js(script, js_input, base_url) {
+                            extracted = res;
                         }
                     }
-                    ParseMode::XPath => {
-                        html::select_xpath(&content_body, self.strip_mode_prefix(&content_rule))
-                            .first()
-                            .cloned()
-                            .unwrap_or_default()
+
+                    if let Some(reg) = inline_regex {
+                        extracted = apply_legado_regex(&extracted, reg);
                     }
-                    _ => {
-                        let doc = html::parse_document(&content_body);
-                        let result =
-                            html::select_all_text(&doc, self.strip_mode_prefix(&content_rule));
-                        result.unwrap_or_default()
-                    }
+
+                    extracted
                 };
 
                 if let Some(replace) = rule.replace_regex.as_deref() {
@@ -360,36 +541,59 @@ impl RuleEngine {
         body: &str,
         base_url: &str,
     ) -> Option<String> {
-        let rule = source.rule_content.clone().unwrap_or_default();
-        let next_rule = rule.next_content_url.as_deref()?;
-        if next_rule.is_empty() {
-            return None;
-        }
+        with_js_lib(source.js_lib.as_deref(), || {
+            let rule = source.rule_content.clone().unwrap_or_default();
+            let next_rule = rule.next_content_url.as_deref()?.trim();
+            if next_rule.is_empty() {
+                return None;
+            }
 
-        let mode = self.detect_mode(next_rule, body);
-        let next_url = match mode {
-            ParseMode::JsonPath => {
-                if let Ok(v) = serde_json::from_str::<Value>(body) {
-                    jsonpath::jsonpath_first_string(&v, self.strip_mode_prefix(next_rule))
-                } else {
-                    None
+            let next_url = if matches!(self.detect_mode(next_rule, body), ParseMode::Js) {
+                let script = self.strip_mode_prefix(next_rule);
+                eval_js(script, body, base_url).ok()
+            } else {
+                let interpolated = self.process_inline_js(next_rule, body, base_url);
+                let (pure_rule, regex_part, trailing_js) = split_rule_parts(&interpolated);
+                let mode = self.detect_mode(&pure_rule, body);
+                let mut extracted = match mode {
+                    ParseMode::JsonPath => {
+                        if let Ok(v) = serde_json::from_str::<Value>(body) {
+                            jsonpath::jsonpath_first_string(&v, self.strip_mode_prefix(&pure_rule))
+                        } else {
+                            None
+                        }
+                    }
+                    ParseMode::XPath => {
+                        html::select_xpath(body, self.strip_mode_prefix(&pure_rule))
+                            .first()
+                            .cloned()
+                    }
+                    _ => {
+                        let doc = html::parse_document(body);
+                        html::select_text(&doc, self.strip_mode_prefix(&pure_rule))
+                    }
+                };
+
+                if let Some(script) = trailing_js {
+                    let js_input = extracted.as_deref().unwrap_or(body);
+                    if let Ok(res) = eval_js(script, js_input, base_url) {
+                        extracted = Some(res);
+                    }
                 }
-            }
-            ParseMode::XPath => html::select_xpath(body, self.strip_mode_prefix(next_rule))
-                .first()
-                .cloned(),
-            _ => {
-                let doc = html::parse_document(body);
-                html::select_text(&doc, self.strip_mode_prefix(next_rule))
-            }
-        };
+                if let Some(reg) = regex_part {
+                    if let Some(val) = extracted {
+                        extracted = Some(apply_legado_regex(&val, reg));
+                    }
+                }
+                extracted
+            };
 
-        if next_url.as_ref().map(|s| s.is_empty()).unwrap_or(true) {
-            return None;
-        }
-
-        let next_url = next_url?;
-        Some(resolve_url(base_url, &next_url))
+            let next_url = next_url?.trim().to_string();
+            if next_url.is_empty() {
+                return None;
+            }
+            Some(resolve_url(base_url, &next_url))
+        })
     }
 
     fn search_detail_fallback(
@@ -418,7 +622,72 @@ impl RuleEngine {
         if let Some(items) = parse_js_output_items(&output) {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                if let Some(book) = build_search_book_from_json(source, &item, base_url, rule) {
+                if let Value::String(html_fragment) = &item {
+                    let doc = html::parse_document(html_fragment);
+                    let mut ctx = HashMap::new();
+                    let name = rule
+                        .name
+                        .as_ref()
+                        .and_then(|r| {
+                            eval_field_html_doc_with_ctx(r, &doc, html_fragment, base_url, &mut ctx)
+                        })
+                        .unwrap_or_default();
+                    if name.trim().is_empty() {
+                        continue;
+                    }
+                    let author = rule
+                        .author
+                        .as_ref()
+                        .and_then(|r| {
+                            eval_field_html_doc_with_ctx(r, &doc, html_fragment, base_url, &mut ctx)
+                        })
+                        .unwrap_or_default();
+                    let book_url = rule
+                        .book_url
+                        .as_ref()
+                        .and_then(|r| {
+                            eval_field_html_doc_with_ctx(r, &doc, html_fragment, base_url, &mut ctx)
+                        })
+                        .unwrap_or_default();
+                    let cover_url = rule
+                        .cover_url
+                        .as_ref()
+                        .and_then(|r| {
+                            eval_field_html_doc_with_ctx(r, &doc, html_fragment, base_url, &mut ctx)
+                        })
+                        .map(|u| resolve_url(base_url, &u));
+                    let intro = rule.intro.as_ref().and_then(|r| {
+                        eval_field_html_doc_with_ctx(r, &doc, html_fragment, base_url, &mut ctx)
+                    });
+                    let kind = rule.kind.as_ref().and_then(|r| {
+                        eval_field_html_doc_with_ctx(r, &doc, html_fragment, base_url, &mut ctx)
+                    });
+                    let last_chapter = rule.last_chapter.as_ref().and_then(|r| {
+                        eval_field_html_doc_with_ctx(r, &doc, html_fragment, base_url, &mut ctx)
+                    });
+                    let update_time = rule.update_time.as_ref().and_then(|r| {
+                        eval_field_html_doc_with_ctx(r, &doc, html_fragment, base_url, &mut ctx)
+                    });
+                    let word_count = rule.word_count.as_ref().and_then(|r| {
+                        eval_field_html_doc_with_ctx(r, &doc, html_fragment, base_url, &mut ctx)
+                    });
+                    out.push(SearchBook {
+                        name,
+                        author,
+                        book_url: resolve_url(base_url, &book_url),
+                        origin: source.book_source_url.clone(),
+                        origin_name: Some(source.book_source_name.clone()),
+                        cover_url,
+                        intro,
+                        kind,
+                        last_chapter,
+                        update_time,
+                        word_count,
+                        book_source_urls: None,
+                    });
+                } else if let Some(book) =
+                    build_search_book_from_json(source, &item, base_url, rule)
+                {
                     out.push(book);
                 }
             }
@@ -561,7 +830,65 @@ impl RuleEngine {
             let mut out = Vec::with_capacity(items.len());
             let mut seen_urls = std::collections::HashSet::new();
             for item in items {
-                if let Some(chapter) =
+                if let Value::String(html_fragment) = &item {
+                    let doc = html::parse_document(html_fragment);
+                    let title = rule
+                        .chapter_name
+                        .as_ref()
+                        .and_then(|r| {
+                            eval_field_html_doc_with_ctx(r, &doc, html_fragment, base_url, ctx)
+                        })
+                        .unwrap_or_default();
+                    if title.is_empty() {
+                        continue;
+                    }
+                    let raw_url = rule
+                        .chapter_url
+                        .as_ref()
+                        .and_then(|r| {
+                            eval_field_html_doc_with_ctx(r, &doc, html_fragment, base_url, ctx)
+                        })
+                        .unwrap_or_default();
+                    let tag = rule.update_time.as_ref().and_then(|r| {
+                        eval_field_html_doc_with_ctx(r, &doc, html_fragment, base_url, ctx)
+                    });
+                    let is_volume = rule
+                        .is_volume
+                        .as_ref()
+                        .and_then(|r| {
+                            eval_field_html_doc_with_ctx(r, &doc, html_fragment, base_url, ctx)
+                        })
+                        .map(is_truthy)
+                        .unwrap_or(false);
+                    let is_vip = rule
+                        .is_vip
+                        .as_ref()
+                        .and_then(|r| {
+                            eval_field_html_doc_with_ctx(r, &doc, html_fragment, base_url, ctx)
+                        })
+                        .map(is_truthy)
+                        .unwrap_or(false);
+                    let is_pay = rule
+                        .is_pay
+                        .as_ref()
+                        .and_then(|r| {
+                            eval_field_html_doc_with_ctx(r, &doc, html_fragment, base_url, ctx)
+                        })
+                        .map(is_truthy)
+                        .unwrap_or(false);
+                    let url = finalize_chapter_url(base_url, &raw_url, &title, is_volume, out.len());
+                    if seen_urls.insert(url.clone()) {
+                        out.push(BookChapter {
+                            title,
+                            url,
+                            index: out.len() as i32,
+                            tag,
+                            is_vip,
+                            is_pay,
+                            is_volume,
+                        });
+                    }
+                } else if let Some(chapter) =
                     build_chapter_from_json(&item, base_url, rule, ctx, out.len())
                 {
                     if seen_urls.insert(chapter.url.clone()) {
@@ -774,9 +1101,8 @@ impl RuleEngine {
         rule: &SearchRule,
         list_rule: &str,
     ) -> Vec<SearchBook> {
-        let package = match sxd_document::parser::parse(body) {
-            Ok(p) => p,
-            Err(_) => return vec![],
+        let Some(package) = html::parse_html_as_xml(body) else {
+            return vec![];
         };
         let document = package.as_document();
         let items = xpath_select_nodes(
@@ -899,57 +1225,57 @@ fn parse_book_info_html(
 
     // Execute init rule if present
     if let Some(init) = &rule.init {
-        let _ = eval_field_html_doc_with_ctx(init, &doc, base_url, ctx);
+        let _ = eval_field_html_doc_with_ctx(init, &doc, body, base_url, ctx);
     }
 
     let name = rule
         .name
         .as_ref()
-        .and_then(|r| eval_field_html_doc_with_ctx(r, &doc, base_url, ctx))
+        .and_then(|r| eval_field_html_doc_with_ctx(r, &doc, body, base_url, ctx))
         .unwrap_or_default();
     let author = rule
         .author
         .as_ref()
-        .and_then(|r| eval_field_html_doc_with_ctx(r, &doc, base_url, ctx))
+        .and_then(|r| eval_field_html_doc_with_ctx(r, &doc, body, base_url, ctx))
         .unwrap_or_default();
     let intro = rule
         .intro
         .as_ref()
-        .and_then(|r| eval_field_html_doc_with_ctx(r, &doc, base_url, ctx));
+        .and_then(|r| eval_field_html_doc_with_ctx(r, &doc, body, base_url, ctx));
     let kind = rule
         .kind
         .as_ref()
-        .and_then(|r| eval_field_html_doc_with_ctx(r, &doc, base_url, ctx));
+        .and_then(|r| eval_field_html_doc_with_ctx(r, &doc, body, base_url, ctx));
     let last_chapter = rule
         .last_chapter
         .as_ref()
-        .and_then(|r| eval_field_html_doc_with_ctx(r, &doc, base_url, ctx));
+        .and_then(|r| eval_field_html_doc_with_ctx(r, &doc, body, base_url, ctx));
     let update_time = rule
         .update_time
         .as_ref()
-        .and_then(|r| eval_field_html_doc_with_ctx(r, &doc, base_url, ctx));
+        .and_then(|r| eval_field_html_doc_with_ctx(r, &doc, body, base_url, ctx));
     let cover_url = rule
         .cover_url
         .as_ref()
-        .and_then(|r| eval_field_html_doc_with_ctx(r, &doc, base_url, ctx))
+        .and_then(|r| eval_field_html_doc_with_ctx(r, &doc, body, base_url, ctx))
         .map(|u| resolve_url(base_url, &u));
     let word_count = rule
         .word_count
         .as_ref()
-        .and_then(|r| eval_field_html_doc_with_ctx(r, &doc, base_url, ctx));
+        .and_then(|r| eval_field_html_doc_with_ctx(r, &doc, body, base_url, ctx));
     let toc_url = rule
         .toc_url
         .as_ref()
-        .and_then(|r| eval_field_html_doc_with_ctx(r, &doc, base_url, ctx))
+        .and_then(|r| eval_field_html_doc_with_ctx(r, &doc, body, base_url, ctx))
         .map(|u| resolve_url(base_url, &u));
     let can_re_name = rule
         .can_re_name
         .as_ref()
-        .and_then(|r| eval_field_html_doc_with_ctx(r, &doc, base_url, ctx));
+        .and_then(|r| eval_field_html_doc_with_ctx(r, &doc, body, base_url, ctx));
     let download_urls = rule
         .download_urls
         .as_ref()
-        .and_then(|r| eval_field_html_doc_with_ctx(r, &doc, base_url, ctx));
+        .and_then(|r| eval_field_html_doc_with_ctx(r, &doc, body, base_url, ctx));
 
     let final_toc_url = toc_url.or_else(|| Some(book_url.to_string()));
 
@@ -982,9 +1308,8 @@ fn parse_book_info_xpath(
     book_url: &str,
     ctx: &mut HashMap<String, String>,
 ) -> Book {
-    let package = match sxd_document::parser::parse(body) {
-        Ok(p) => p,
-        Err(_) => return parse_book_info_html(source, body, base_url, rule, book_url, ctx),
+    let Some(package) = html::parse_html_as_xml(body) else {
+        return parse_book_info_html(source, body, base_url, rule, book_url, ctx);
     };
     let document = package.as_document();
     let scope = select_xpath_scope(
@@ -1154,7 +1479,7 @@ fn parse_chapter_list_html(
 
     // Execute init rule if present
     if let Some(init) = &rule.init {
-        let _ = eval_field_html_doc_with_ctx(init, &doc, base_url, ctx);
+        let _ = eval_field_html_doc_with_ctx(init, &doc, body, base_url, ctx);
     }
 
     let items = html::select_list(&doc, strip_mode_prefix(list_sel));
@@ -1217,14 +1542,24 @@ fn parse_chapter_list_html(
         });
     }
 
-    // Extract next_toc_url(s)
-    let rule_str = rule.next_toc_url.as_deref().unwrap_or("");
-    let raw_urls: Vec<String> = html::select_text_list(&doc, rule_str);
-    let next_urls: Vec<String> = raw_urls
-        .into_iter()
-        .filter(|u| !u.is_empty())
-        .map(|u| resolve_url(base_url, &u))
-        .collect();
+    // Extract next_toc_url(s) - leave to unified extractor if JS/special prefix is used
+    let rule_str = rule.next_toc_url.as_deref().unwrap_or("").trim();
+    let next_urls = if rule_str.is_empty()
+        || rule_str.starts_with("@js:")
+        || rule_str.starts_with("js:")
+        || rule_str.starts_with("<js>")
+        || rule_str.contains("##")
+    {
+        vec![]
+    } else {
+        let clean = strip_mode_prefix(rule_str);
+        let raw_urls: Vec<String> = html::select_text_list(&doc, clean);
+        raw_urls
+            .into_iter()
+            .filter(|u| !u.is_empty())
+            .map(|u| resolve_url(base_url, &u))
+            .collect()
+    };
 
     (out, next_urls)
 }
@@ -1236,16 +1571,15 @@ fn parse_chapter_list_xpath(
     list_rule: &str,
     ctx: &mut HashMap<String, String>,
 ) -> (Vec<BookChapter>, Vec<String>) {
-    let package = match sxd_document::parser::parse(body) {
-        Ok(p) => p,
-        Err(_) => return parse_chapter_list_html(body, base_url, rule, list_rule, ctx),
+    let Some(package) = html::parse_html_as_xml(body) else {
+        return parse_chapter_list_html(body, base_url, rule, list_rule, ctx);
     };
     let document = package.as_document();
     let scope = select_xpath_scope(
         sxd_xpath::nodeset::Node::Root(document.root()),
         rule.init.as_deref(),
     );
-    let items = xpath_select_nodes(scope, list_rule);
+    let items = xpath_select_nodes(scope, strip_mode_prefix(list_rule));
 
     let mut seen_urls = std::collections::HashSet::new();
     let mut out = Vec::with_capacity(items.len());
@@ -1427,8 +1761,12 @@ fn select_json_scope(
 }
 
 fn pick_json_field(v: &Value, rule: Option<&str>) -> Option<String> {
-    let rule = rule?;
-    if rule.trim_start().starts_with('$') {
+    let rule = rule?.trim();
+    if rule.is_empty() {
+        return None;
+    }
+    let rule = strip_mode_prefix(rule).trim();
+    if rule.starts_with('$') {
         return jsonpath::jsonpath_first_string(v, rule);
     }
     if let Some(obj) = v.as_object() {
@@ -1436,36 +1774,69 @@ fn pick_json_field(v: &Value, rule: Option<&str>) -> Option<String> {
             return jsonpath::value_to_string(val);
         }
     }
+    if rule.contains('.') {
+        let mut current = v;
+        for part in rule.split('.') {
+            if let Some(next) = current.as_object().and_then(|o| o.get(part)) {
+                current = next;
+            } else {
+                return None;
+            }
+        }
+        return jsonpath::value_to_string(current);
+    }
     None
 }
 
 fn resolve_url(base: &str, url: &str) -> String {
-    let base = normalize_source_url(base);
-    let url = normalize_source_url(strip_url_config(url));
+    let base = normalize_source_url(split_legado_url_options(base).0);
+    let (raw_url, option_suffix) = split_legado_url_options(url);
+    let clean_url = normalize_source_url(strip_url_config(raw_url));
 
-    if url.is_empty() {
-        return base.to_string();
-    }
-    if url.starts_with("http://") || url.starts_with("https://") {
-        return url.to_string();
-    }
-    if url.starts_with("//") {
-        return format!("https:{}", url);
-    }
-
-    let mut base_url = match url::Url::parse(&base) {
-        Ok(u) => u,
-        Err(_) => return url.to_string(),
+    let resolved = if clean_url.is_empty() {
+        base
+    } else if clean_url.starts_with("http://") || clean_url.starts_with("https://") {
+        clean_url
+    } else if clean_url.starts_with("//") {
+        format!("https:{}", clean_url)
+    } else {
+        match url::Url::parse(&base) {
+            Ok(mut base_url) => {
+                base_url.set_fragment(None);
+                match base_url.join(&clean_url) {
+                    Ok(u) => u.to_string(),
+                    Err(_) => {
+                        let base = base.trim_end_matches('/');
+                        format!("{}/{}", base, clean_url.trim_start_matches('/'))
+                    }
+                }
+            }
+            Err(_) => clean_url,
+        }
     };
-    base_url.set_fragment(None);
 
-    match base_url.join(&url) {
-        Ok(u) => u.to_string(),
-        Err(_) => {
-            let base = base.trim_end_matches('/');
-            format!("{}/{}", base, url.trim_start_matches('/'))
+    if let Some(opts) = option_suffix {
+        let trimmed_opts = opts.trim();
+        if !trimmed_opts.is_empty() {
+            return format!("{},{}", resolved, trimmed_opts);
         }
     }
+    resolved
+}
+
+fn split_legado_url_options(url: &str) -> (&str, Option<&str>) {
+    for (idx, ch) in url.char_indices() {
+        if ch != ',' {
+            continue;
+        }
+        let after = &url[idx + ch.len_utf8()..];
+        let trimmed = after.trim_start();
+        if trimmed.starts_with('{') && trimmed.ends_with('}') {
+            let opt_start = url.len() - trimmed.len();
+            return (url[..idx].trim_end(), Some(&url[opt_start..]));
+        }
+    }
+    (url, None)
 }
 
 fn interpolate_json_templates(
@@ -1579,16 +1950,18 @@ fn eval_field_html_with_ctx(
 ) -> Option<String> {
     // Handle mode forcing prefixes
     let rule = rule.trim();
-    if rule.starts_with("@css:") {
+    if rule.is_empty() {
+        return None;
+    }
+    if rule.starts_with("@css:") || rule.starts_with("@CSS:") {
         let pure = &rule[5..];
         return eval_field_html_with_ctx(pure, el, base_url, ctx);
     }
-    if rule.starts_with("@xpath:") {
-        // XPath from element - not directly supported, return None
-        return None;
+    if rule.starts_with("@xpath:") || rule.starts_with("@XPath:") || rule.starts_with("@XPATH:") {
+        let pure = &rule[7..];
+        return html::select_xpath(&el.html(), pure).into_iter().next();
     }
-    if rule.starts_with("@json:") {
-        // JSON from element - not applicable
+    if rule.starts_with("@json:") || rule.starts_with("@Json:") || rule.starts_with("@JSON:") {
         return None;
     }
 
@@ -1597,16 +1970,24 @@ fn eval_field_html_with_ctx(
         return Some(res);
     }
 
+    let raw_html = el.html();
+    // If rule is pure JS (`@js:` / `js:` / `<js>...</js>`), pass the element's HTML directly
+    if rule.starts_with("@js:") || rule.starts_with("js:") || rule.starts_with("<js>") {
+        let script = strip_js_rule(rule);
+        let res = eval_js(script, &raw_html, base_url).ok()?;
+        let trimmed = res.trim();
+        return if trimmed.is_empty() { None } else { Some(res) };
+    }
+
     let input = html::extract_text(el, "textNodes").unwrap_or_default();
     let interpolated_rule = interpolate_common_templates(rule, &input, base_url, ctx);
     let had_templates = interpolated_rule != rule;
-    let (pure_rule, regex_part) = split_legado_regex(&interpolated_rule);
-    let (pure, js) = extract_js(&pure_rule);
+    let (pure, regex_part, js) = split_rule_parts(&interpolated_rule);
 
     let mut text = if pure.is_empty() {
-        "".to_string()
+        raw_html.clone()
     } else {
-        html::select_text_from_element(el, pure).unwrap_or_default()
+        html::select_text_from_element(el, &pure).unwrap_or_default()
     };
     if text.is_empty() && had_templates && !pure.is_empty() {
         text = pure.to_string();
@@ -1632,31 +2013,56 @@ fn eval_field_html_with_ctx(
 fn eval_field_html_doc_with_ctx(
     rule: &str,
     doc: &scraper::Html,
+    raw_body: &str,
     base_url: &str,
     ctx: &mut HashMap<String, String>,
 ) -> Option<String> {
     // Handle mode forcing prefixes
     let rule = rule.trim();
-    if rule.starts_with("@css:") {
-        let pure = &rule[5..];
-        return eval_field_html_doc_with_ctx(pure, doc, base_url, ctx);
+    if rule.is_empty() {
+        return None;
     }
-    if rule.starts_with("@xpath:") {
+    if rule.starts_with("@css:") || rule.starts_with("@CSS:") {
+        let pure = &rule[5..];
+        return eval_field_html_doc_with_ctx(pure, doc, raw_body, base_url, ctx);
+    }
+    if rule.starts_with("@xpath:") || rule.starts_with("@XPath:") || rule.starts_with("@XPATH:") {
         let pure = &rule[7..];
-        return html::select_xpath(&doc.html(), pure).first().cloned();
+        let (xpath_part, regex_part, js_part) = split_rule_parts(pure);
+        let mut text = html::select_xpath(raw_body, &xpath_part)
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        if let Some(script) = js_part {
+            if let Ok(res) = eval_js(script, &text, base_url) {
+                text = res;
+            }
+        }
+        if let Some(reg) = regex_part {
+            text = apply_legado_regex(&text, reg);
+        }
+        return if text.is_empty() { None } else { Some(text) };
     }
 
-    if let Some(res) = try_put_get_html_doc(rule, doc, base_url, ctx) {
+    if let Some(res) = try_put_get_html_doc(rule, doc, raw_body, base_url, ctx) {
         return Some(res);
     }
 
-    let interpolated_rule = interpolate_common_templates(rule, &doc.html(), base_url, ctx);
+    // If rule starts directly with JS (`@js:` / `js:` / `<js>...</js>`), pass raw page HTML as `result`
+    if rule.starts_with("@js:") || rule.starts_with("js:") || rule.starts_with("<js>") {
+        let script = strip_js_rule(rule);
+        let res = eval_js(script, raw_body, base_url).ok()?;
+        let trimmed = res.trim();
+        return if trimmed.is_empty() { None } else { Some(res) };
+    }
+
+    let interpolated_rule = interpolate_common_templates(rule, raw_body, base_url, ctx);
     let had_templates = interpolated_rule != rule;
-    let (pure, js) = extract_js(&interpolated_rule);
+    let (pure, regex_part, js) = split_rule_parts(&interpolated_rule);
     let mut text = if pure.is_empty() {
-        "".to_string()
+        raw_body.to_string()
     } else {
-        html::select_text(doc, pure).unwrap_or_default()
+        html::select_text(doc, &pure).unwrap_or_default()
     };
     if text.is_empty() && had_templates && !pure.is_empty() {
         text = pure.to_string();
@@ -1664,9 +2070,12 @@ fn eval_field_html_doc_with_ctx(
 
     if let Some(script) = js {
         if let Ok(res) = eval_js(script, &text, base_url) {
-            return Some(res);
+            text = res;
         }
-        return Some(text);
+    }
+
+    if let Some(reg) = regex_part {
+        text = apply_legado_regex(&text, reg);
     }
 
     if text.is_empty() {
@@ -1682,24 +2091,28 @@ fn eval_field_xpath_with_ctx(
     base_url: &str,
     ctx: &mut HashMap<String, String>,
 ) -> Option<String> {
-    if rule.trim().is_empty() {
+    let rule = rule.trim();
+    if rule.is_empty() {
         return None;
     }
     if let Some(res) = try_put_get_xpath(rule, node, base_url, ctx) {
         return Some(res);
     }
 
+    if rule.starts_with("@js:") || rule.starts_with("js:") || rule.starts_with("<js>") {
+        let script = strip_js_rule(rule);
+        let res = eval_js(script, &node.string_value(), base_url).ok()?;
+        return if res.trim().is_empty() { None } else { Some(res) };
+    }
+
     let interpolated_rule = interpolate_common_templates(rule, &node.string_value(), base_url, ctx);
     let had_templates = interpolated_rule != rule;
-    let (pure_rule, regex_part) = split_legado_regex(&interpolated_rule);
-    let (pure, js) = extract_js(&pure_rule);
-    let mut text = if pure.trim().is_empty() {
+    let (pure, regex_part, js) = split_rule_parts(&interpolated_rule);
+    let pure_clean = strip_mode_prefix(&pure).trim();
+    let mut text = if pure_clean.is_empty() {
         node.string_value()
     } else {
-        xpath_eval_strings(node, pure)
-            .into_iter()
-            .next()
-            .unwrap_or_default()
+        eval_xpath_shorthand_or_expr(node, pure_clean)
     };
     if text.is_empty() && had_templates && !pure.is_empty() {
         text = pure.to_string();
@@ -1718,6 +2131,27 @@ fn eval_field_xpath_with_ctx(
     } else {
         Some(text)
     }
+}
+
+fn eval_xpath_shorthand_or_expr(node: sxd_xpath::nodeset::Node<'_>, expr: &str) -> String {
+    let trimmed = expr.trim();
+    match trimmed {
+        "text" | "@text" | "textNodes" | "@textNodes" | "ownText" | "@ownText" | "html"
+        | "@html" | "all" | "@all" => return node.string_value().trim().to_string(),
+        "href" | "src" | "content" | "value" | "title" | "alt" | "data-src" | "data-original" => {
+            let attr_expr = format!("@{}", trimmed);
+            if let Some(val) = xpath_eval_strings(node, &attr_expr).into_iter().next() {
+                if !val.is_empty() {
+                    return val;
+                }
+            }
+        }
+        _ => {}
+    }
+    xpath_eval_strings(node, trimmed)
+        .into_iter()
+        .next()
+        .unwrap_or_default()
 }
 
 fn select_xpath_scope<'a>(
@@ -1779,27 +2213,71 @@ fn eval_field_json_with_ctx(
     base_url: &str,
     ctx: &mut HashMap<String, String>,
 ) -> Option<String> {
+    let rule = rule.trim();
+    if rule.is_empty() {
+        return None;
+    }
     if let Some(res) = try_put_get_json(rule, v, base_url, ctx) {
         return Some(res);
     }
 
-    let interpolated_rule = interpolate_json_templates(rule, v, base_url, ctx);
-    let (pure_rule, regex_part) = split_legado_regex(&interpolated_rule);
-    let (pure, js) = extract_js(&pure_rule);
+    // Pure JS rule receives serialized JSON item as `result`
+    if rule.starts_with("@js:") || rule.starts_with("js:") || rule.starts_with("<js>") {
+        let script = strip_js_rule(rule);
+        let item_json = serde_json::to_string(v).unwrap_or_default();
+        let res = eval_js(script, &item_json, base_url).ok()?;
+        return if res.trim().is_empty() { None } else { Some(res) };
+    }
 
-    let mut text = if pure.is_empty() {
-        "".to_string()
-    } else if pure.contains("{{") && pure.contains("}}") {
-        pure.to_string()
-    } else if pure.contains('/')
-        || pure.contains('?')
-        || pure.contains('&')
-        || pure.contains('=')
-        || pure.contains(',')
+    let combo = crate::parser::rule_analyzer::split_top_level(rule, &["&&", "||", "%%"]);
+    if let Some(operator) = combo.delimiter.as_deref() {
+        let mut results = Vec::new();
+        for part in &combo.parts {
+            let val = eval_field_json_with_ctx(part, v, base_url, ctx);
+            match operator {
+                "||" => {
+                    if let Some(found) = val.filter(|s| !s.trim().is_empty()) {
+                        return Some(found);
+                    }
+                }
+                "&&" | "%%" => {
+                    if let Some(found) = val.filter(|s| !s.trim().is_empty()) {
+                        results.push(found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        return if results.is_empty() {
+            None
+        } else {
+            Some(results.join("\n"))
+        };
+    }
+
+    let interpolated_rule = interpolate_json_templates(rule, v, base_url, ctx);
+    let had_templates = interpolated_rule != rule;
+    let (pure, regex_part, js) = split_rule_parts(&interpolated_rule);
+
+    let pure_clean = strip_mode_prefix(&pure).trim();
+    let mut text = if pure_clean.is_empty() {
+        serde_json::to_string(v).unwrap_or_default()
+    } else if pure_clean.starts_with('$') {
+        pick_json_field(v, Some(pure_clean)).unwrap_or_default()
+    } else if pure_clean.contains("{{") && pure_clean.contains("}}") {
+        pure_clean.to_string()
+    } else if had_templates
+        || pure_clean.starts_with("http://")
+        || pure_clean.starts_with("https://")
+        || pure_clean.contains('/')
+        || pure_clean.contains('?')
+        || pure_clean.contains('&')
+        || pure_clean.contains('=')
+        || pure_clean.contains(',')
     {
-        pure.to_string()
+        pick_json_field(v, Some(pure_clean)).unwrap_or_else(|| pure_clean.to_string())
     } else {
-        pick_json_field(v, Some(pure)).unwrap_or_default()
+        pick_json_field(v, Some(pure_clean)).unwrap_or_default()
     };
 
     if let Some(script) = js {
@@ -1854,6 +2332,7 @@ fn try_put_get_html(
 fn try_put_get_html_doc(
     rule: &str,
     doc: &scraper::Html,
+    raw_body: &str,
     base_url: &str,
     ctx: &mut HashMap<String, String>,
 ) -> Option<String> {
@@ -1865,7 +2344,7 @@ fn try_put_get_html_doc(
                 if let Some(idx) = part.find(':') {
                     let key = part[..idx].trim();
                     let val_rule = part[idx + 1..].trim().trim_matches('"');
-                    let val = eval_field_html_doc_with_ctx(val_rule, doc, base_url, ctx)
+                    let val = eval_field_html_doc_with_ctx(val_rule, doc, raw_body, base_url, ctx)
                         .unwrap_or_default();
                     ctx.insert(key.to_string(), val);
                 }
@@ -1947,6 +2426,75 @@ fn try_put_get_xpath(
     None
 }
 
+/// Split a rule into `(pure_selector, optional_legado_regex, optional_js)` safely,
+/// ensuring `##` inside JS blocks is never mistaken for a Legado regex delimiter.
+fn split_rule_parts(rule: &str) -> (String, Option<&str>, Option<&str>) {
+    let (before_js, js_part) = extract_js(rule);
+    let (pure, regex_part) = split_legado_regex(before_js);
+    (pure, regex_part, js_part)
+}
+
+fn apply_init_rule(
+    body: &str,
+    base_url: &str,
+    init_rule: Option<&str>,
+    ctx: &mut HashMap<String, String>,
+) -> (String, bool) {
+    let Some(init) = init_rule.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (body.to_string(), false);
+    };
+
+    if init.starts_with("@js:") || init.starts_with("js:") || init.starts_with("<js>") {
+        let script = strip_js_rule(init);
+        if let Ok(res) = eval_js(script, body, base_url) {
+            if !res.trim().is_empty() {
+                return (res, true);
+            }
+        }
+        return (body.to_string(), true);
+    }
+
+    if init.starts_with("@put:") {
+        let trimmed = body.trim();
+        if (trimmed.starts_with('{') || trimmed.starts_with('['))
+            && serde_json::from_str::<Value>(trimmed).is_ok()
+        {
+            if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                let _ = try_put_get_json(init, &v, base_url, ctx);
+                return (body.to_string(), true);
+            }
+        }
+        let doc = html::parse_document(body);
+        let _ = try_put_get_html_doc(init, &doc, body, base_url, ctx);
+        return (body.to_string(), true);
+    }
+
+    (body.to_string(), false)
+}
+
+fn parse_url_list_output(output: &str) -> Vec<String> {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return vec![];
+    }
+    if trimmed.starts_with('[') {
+        if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(trimmed) {
+            return items
+                .into_iter()
+                .filter_map(|v| jsonpath::value_to_string(&v))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+    }
+    trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 fn split_legado_regex(rule: &str) -> (String, Option<&str>) {
     if let Some(idx) = rule.find("##") {
         let (pure, reg) = rule.split_at(idx);
@@ -1969,38 +2517,63 @@ fn apply_legado_regex(text: &str, regex_part: &str) -> String {
 
     let parts: Vec<&str> = regex_part.split("##").collect();
 
-    // Support: ##regex##replace
+    // Support: ##regex##replace and ##regex (delete match, empty replacement!)
     let start_idx = if regex_part.starts_with("##") { 1 } else { 0 };
 
     let mut out = text.to_string();
     let mut i = start_idx;
-    while i + 1 < parts.len() {
+    while i < parts.len() {
         let regex = parts[i];
         if regex.is_empty() {
             i += 1;
             continue;
         }
 
-        let replace = parts[i + 1];
+        let replace = if i + 1 < parts.len() { parts[i + 1] } else { "" };
 
         if first_only && i + 2 >= parts.len() {
             // Last replacement with ### suffix - first match only
-            out = apply_regex_replace_first(&out, regex, replace);
+            out = apply_regex_replace_compat(&out, regex, replace, true);
         } else {
-            out = apply_regex_replace(&out, regex, replace);
+            out = apply_regex_replace_compat(&out, regex, replace, false);
         }
         i += 2;
     }
     out
 }
 
-/// Apply regex replacement to first match only
-fn apply_regex_replace_first(text: &str, pattern: &str, replacement: &str) -> String {
-    let re = match regex::Regex::new(pattern) {
-        Ok(r) => r,
-        Err(_) => return text.to_string(),
-    };
-    re.replace(text, replacement).to_string()
+/// Apply regex replacement using Rust `regex` when possible, falling back to QuickJS RegExp
+/// for lookahead/lookbehind/backreference patterns (e.g. `^(?!.+_\d+\.html$).*$`).
+fn apply_regex_replace_compat(
+    text: &str,
+    pattern: &str,
+    replacement: &str,
+    first_only: bool,
+) -> String {
+    if let Ok(re) = regex::Regex::new(pattern) {
+        return if first_only {
+            re.replace(text, replacement).into_owned()
+        } else {
+            re.replace_all(text, replacement).into_owned()
+        };
+    }
+
+    // Fallback to JS RegExp for PCRE/Java regex features (lookahead/lookbehind/backreferences)
+    let mut bindings = HashMap::new();
+    bindings.insert("pat".to_string(), json!(pattern));
+    bindings.insert("rep".to_string(), json!(replacement));
+    bindings.insert("flags".to_string(), json!(if first_only { "m" } else { "gm" }));
+    let script = r#"
+        (function() {
+            try {
+                var re = new RegExp(pat, flags);
+                return String(result).replace(re, rep);
+            } catch (e) {
+                return String(result);
+            }
+        })()
+    "#;
+    eval_js_with_bindings(script, text, "", &bindings).unwrap_or_else(|_| text.to_string())
 }
 
 fn normalize_list_rule(rule: &str) -> (&str, bool) {

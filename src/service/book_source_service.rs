@@ -31,10 +31,13 @@ impl BookSourceService {
     }
 
     pub async fn save_many(&self, user_ns: &str, sources: Vec<BookSource>) -> Result<(), AppError> {
+        let mut items = Vec::with_capacity(sources.len());
         for s in sources {
-            self.save(user_ns, s).await?;
+            let json =
+                serde_json::to_string(&s).map_err(|e| AppError::BadRequest(e.to_string()))?;
+            items.push((s, json));
         }
-        Ok(())
+        self.repo.upsert_many(user_ns, &items).await
     }
 
     pub async fn get(

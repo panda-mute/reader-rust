@@ -33,6 +33,33 @@ impl BookSourceRepo {
         Ok(())
     }
 
+    pub async fn upsert_many(
+        &self,
+        user_ns: &str,
+        items: &[(BookSource, String)],
+    ) -> Result<(), AppError> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin().await?;
+        let ts = now_ts();
+        for (source, json) in items {
+            sqlx::query(
+                "INSERT INTO book_sources (user_ns, book_source_url, book_source_name, json, updated_at) VALUES (?1, ?2, ?3, ?4, ?5) \
+                 ON CONFLICT(user_ns, book_source_url) DO UPDATE SET book_source_name=excluded.book_source_name, json=excluded.json, updated_at=excluded.updated_at",
+            )
+            .bind(user_ns)
+            .bind(&source.book_source_url)
+            .bind(&source.book_source_name)
+            .bind(json)
+            .bind(ts)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn delete(&self, user_ns: &str, book_source_url: &str) -> Result<(), AppError> {
         sqlx::query("DELETE FROM book_sources WHERE user_ns=?1 AND book_source_url=?2")
             .bind(user_ns)

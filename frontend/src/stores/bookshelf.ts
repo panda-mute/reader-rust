@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import {
+  checkBookUpdates,
   getBookshelfWithCacheInfo,
   getBookGroups,
   deleteBook as apiDeleteBook,
@@ -55,37 +56,36 @@ export const useBookshelfStore = defineStore('bookshelf', () => {
     await refreshRecentBooks()
   }
 
+  async function loadBooks() {
+    const [serverBooks, browserSummaries] = await Promise.all([
+      getBookshelfWithCacheInfo(),
+      listBrowserCacheSummary().catch(() => []),
+    ])
+    const browserMap = new Map(browserSummaries.map((item) => [item.bookUrl, item.cachedChapterCount]))
+    books.value = serverBooks.map((book) => ({
+      ...book,
+      browserCachedChapterCount: isLocalBook(book) ? 0 : browserMap.get(book.bookUrl) || 0,
+    }))
+    await refreshRecentBooks()
+  }
+
   async function fetchBooks() {
     loading.value = true
     try {
-      const [serverBooks, browserSummaries] = await Promise.all([
-        getBookshelfWithCacheInfo(),
-        listBrowserCacheSummary().catch(() => []),
-      ])
-      const browserMap = new Map(browserSummaries.map((item) => [item.bookUrl, item.cachedChapterCount]))
-      books.value = serverBooks.map((book) => ({
-        ...book,
-        browserCachedChapterCount: isLocalBook(book) ? 0 : browserMap.get(book.bookUrl) || 0,
-      }))
-      await refreshRecentBooks()
+      await loadBooks()
     } finally {
       loading.value = false
     }
   }
 
+  /** Look for new chapters at the book sources, then reload the shelf. */
   async function refreshBooks() {
     refreshing.value = true
     try {
-      const [serverBooks, browserSummaries] = await Promise.all([
-        getBookshelfWithCacheInfo(),
-        listBrowserCacheSummary().catch(() => []),
-      ])
-      const browserMap = new Map(browserSummaries.map((item) => [item.bookUrl, item.cachedChapterCount]))
-      books.value = serverBooks.map((book) => ({
-        ...book,
-        browserCachedChapterCount: isLocalBook(book) ? 0 : browserMap.get(book.bookUrl) || 0,
-      }))
-      await refreshRecentBooks()
+      const [report] = await Promise.allSettled([checkBookUpdates()])
+      await loadBooks()
+      if (report.status === 'rejected') throw report.reason
+      return report.value
     } finally {
       refreshing.value = false
     }

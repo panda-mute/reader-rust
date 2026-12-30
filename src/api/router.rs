@@ -92,6 +92,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/reader3/getBookshelf", get(handlers::get_bookshelf))
         .route(
+            "/reader3/checkBookUpdates",
+            post(handlers::check_book_updates),
+        )
+        .route(
             "/reader3/getShelfBook",
             get(handlers::get_shelf_book).post(handlers::get_shelf_book),
         )

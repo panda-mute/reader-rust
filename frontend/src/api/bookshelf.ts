@@ -10,6 +10,18 @@ export function getBookshelfWithCacheInfo() {
   return http.get<Book[]>('/getShelfBookWithCacheInfo').then((r) => r.data)
 }
 
+export interface ShelfUpdateReport {
+  /** 有新章节的书 */
+  updated: number
+  failed: number
+  /** 因超时留到下次检查的书 */
+  remaining: number
+}
+
+export function checkBookUpdates() {
+  return http.post<ShelfUpdateReport>('/checkBookUpdates').then((r) => r.data)
+}
+
 export function getShelfBook(url: string) {
   return http.post<Book>('/getShelfBook', { url }).then((r) => r.data)
 }

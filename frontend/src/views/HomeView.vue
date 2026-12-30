@@ -43,14 +43,14 @@
             </svg>
             <span class="shelf-btn-label">{{ localBookUploading ? '导入中' : '导入本地书' }}</span>
           </button>
-          <button class="shelf-btn" type="button" title="刷新书架" aria-label="刷新书架" @click="handleRefreshBooks" :disabled="shelfStore.refreshing">
+          <button class="shelf-btn" type="button" title="检查新章节并刷新书架" aria-label="检查新章节并刷新书架" @click="handleRefreshBooks" :disabled="shelfStore.refreshing">
             <svg :class="{ spinning: shelfStore.refreshing }" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <path d="M21 12a9 9 0 0 0-15.55-6.2L3 8" />
               <path d="M3 3v5h5" />
               <path d="M3 12a9 9 0 0 0 15.55 6.2L21 16" />
               <path d="M21 21v-5h-5" />
             </svg>
-            <span class="shelf-btn-label">{{ shelfStore.refreshing ? '刷新中' : '刷新书架' }}</span>
+            <span class="shelf-btn-label">{{ shelfStore.refreshing ? '检查更新中' : '刷新书架' }}</span>
           </button>
           <button class="shelf-btn" type="button" title="分组管理" aria-label="分组管理" @click="showGroupManager = true">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -324,7 +324,11 @@ async function handleReorderBooks(payload: { draggedUrl: string; targetUrl: stri
 
 async function handleRefreshBooks() {
   try {
-    await shelfStore.refreshBooks()
+    const { updated, failed, remaining } = await shelfStore.refreshBooks()
+    const parts = [updated ? `${updated} 本书有新章节` : '没有发现新章节']
+    if (failed) parts.push(`${failed} 本检查失败`)
+    if (remaining) parts.push(`还有 ${remaining} 本未检查，可再次刷新`)
+    appStore.showToast(parts.join('，'))
   } catch (e: any) {
     appStore.showToast(e.message || '刷新书架失败', 'error')
   }

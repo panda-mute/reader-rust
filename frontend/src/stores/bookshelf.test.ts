@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { useBookshelfStore } from './bookshelf'
-import { getBookshelfWithCacheInfo } from '../api/bookshelf'
+import { checkBookUpdates, getBookshelfWithCacheInfo } from '../api/bookshelf'
 import { searchBookMultiSSE } from '../api/search'
 import { listBrowserCacheSummary } from '../utils/browserCache'
 
@@ -10,6 +10,7 @@ vi.mock('../api/search', () => ({
 }))
 
 vi.mock('../api/bookshelf', () => ({
+  checkBookUpdates: vi.fn(),
   getBookshelfWithCacheInfo: vi.fn(),
   getBookGroups: vi.fn(),
   deleteBook: vi.fn(),
@@ -38,6 +39,29 @@ describe('bookshelf search state', () => {
     vi.mocked(getBookshelfWithCacheInfo).mockResolvedValue([])
     vi.mocked(listBrowserCacheSummary).mockResolvedValue([])
     vi.mocked(searchBookMultiSSE).mockReset()
+  })
+
+  it('checks for new chapters before reloading the shelf', async () => {
+    const report = { updated: 1, failed: 0, remaining: 0 }
+    const calls: string[] = []
+    vi.mocked(checkBookUpdates).mockImplementation(async () => { calls.push('check'); return report })
+    vi.mocked(getBookshelfWithCacheInfo).mockImplementation(async () => { calls.push('load'); return [] })
+    const store = useBookshelfStore()
+
+    await expect(store.refreshBooks()).resolves.toEqual(report)
+    expect(calls).toEqual(['check', 'load'])
+  })
+
+  it('still reloads the shelf when the update check fails', async () => {
+    vi.mocked(checkBookUpdates).mockRejectedValue(new Error('timeout'))
+    vi.mocked(getBookshelfWithCacheInfo).mockResolvedValue([
+      { name: '书', author: '', origin: 'a', bookUrl: 'b' },
+    ])
+    const store = useBookshelfStore()
+
+    await expect(store.refreshBooks()).rejects.toThrow('timeout')
+    expect(store.books).toHaveLength(1)
+    expect(store.refreshing).toBe(false)
   })
 
   it('starts searches across all sources by default', () => {

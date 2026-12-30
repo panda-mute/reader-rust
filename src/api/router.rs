@@ -1,14 +1,19 @@
 use crate::api::{handlers, AppState};
 use axum::{
     extract::DefaultBodyLimit,
+    http::{header, Extensions, HeaderMap, HeaderValue, StatusCode, Version},
     routing::{any, get, post},
     Router,
 };
 use std::path::PathBuf;
+use tower::ServiceBuilder;
+use tower_http::compression::{predicate::SizeAbove, CompressionLayer, Predicate};
 use tower_http::cors::CorsLayer;
 use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
 use tower_http::services::ServeDir;
+use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::trace::TraceLayer;
+use tower_http::CompressionLevel;
 
 pub fn build_router(state: AppState) -> Router {
     let api = Router::new()
@@ -296,19 +301,62 @@ pub fn build_router(state: AppState) -> Router {
     let assets_root = state.config.assets_dir.clone();
     let web_assets_root = PathBuf::from(&web_root).join("assets");
 
+    let revalidate = SetResponseHeaderLayer::if_not_present(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache"),
+    );
+    // Uploaded files share the "/assets" prefix with the build output, but their names
+    // can be reused, so only the content-hashed build files are cached for good.
+    let uploads = ServiceBuilder::new()
+        .layer(revalidate.clone())
+        .service(ServeDir::new(assets_root));
+    let assets = ServiceBuilder::new()
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=31536000, immutable"),
+        ))
+        .service(ServeDir::new(web_assets_root).fallback(uploads));
+
     let static_web = Router::new()
-        .nest_service(
-            "/assets",
-            ServeDir::new(web_assets_root).not_found_service(ServeDir::new(assets_root)),
-        )
-        .fallback_service(ServeDir::new(web_root));
+        .nest_service("/assets", assets)
+        .fallback_service(
+            ServiceBuilder::new()
+                .layer(revalidate)
+                .service(ServeDir::new(web_root)),
+        );
 
     Router::new()
         .merge(api)
         .merge(static_web)
+        .layer(
+            CompressionLayer::new()
+                .quality(CompressionLevel::Fastest)
+                .compress_when(SizeAbove::new(1024).and(is_compressible)),
+        )
         .layer(DefaultBodyLimit::max(100 * 1024 * 1024))
         .layer(TraceLayer::new_for_http())
         .layer(PropagateRequestIdLayer::x_request_id())
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid::default()))
         .layer(CorsLayer::very_permissive())
+}
+
+/// Text formats only. Notably leaves out event streams, which must not be buffered,
+/// and images and audio, which are compressed already.
+fn is_compressible(_: StatusCode, _: Version, headers: &HeaderMap, _: &Extensions) -> bool {
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    let mime = content_type.split(';').next().unwrap_or_default().trim();
+    matches!(
+        mime,
+        "application/json"
+            | "application/javascript"
+            | "application/manifest+json"
+            | "image/svg+xml"
+            | "text/css"
+            | "text/html"
+            | "text/javascript"
+            | "text/plain"
+    )
 }

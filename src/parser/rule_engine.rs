@@ -7,7 +7,7 @@ use crate::parser::{
     js::{eval_js, eval_js_with_bindings, with_js_lib},
     jsonpath,
 };
-use crate::util::text::normalize_source_url;
+use crate::util::text::{cached_regex, normalize_source_url};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::{json, Value};
@@ -2550,7 +2550,7 @@ fn apply_regex_replace_compat(
     replacement: &str,
     first_only: bool,
 ) -> String {
-    if let Ok(re) = regex::Regex::new(pattern) {
+    if let Some(re) = cached_regex(pattern) {
         return if first_only {
             re.replace(text, replacement).into_owned()
         } else {

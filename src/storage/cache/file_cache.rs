@@ -1,4 +1,7 @@
+use crate::storage::fs::atomic::write_atomic;
 use crate::util::hash::md5_hex;
+use std::collections::HashSet;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use tokio::fs;
 
@@ -22,11 +25,11 @@ impl FileCache {
         chapter_key: &str,
     ) -> anyhow::Result<Option<String>> {
         let path = self.chapter_path(user_ns, book_key, chapter_key);
-        if !path.exists() {
-            return Ok(None);
+        match fs::read_to_string(path).await {
+            Ok(data) => Ok(Some(data)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
         }
-        let data = fs::read_to_string(path).await?;
-        Ok(Some(data))
     }
 
     /// Put cached content for a specific book
@@ -38,24 +41,7 @@ impl FileCache {
         value: &str,
     ) -> anyhow::Result<()> {
         let path = self.chapter_path(user_ns, book_key, chapter_key);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).await?;
-        }
-        fs::write(path, value).await?;
-        Ok(())
-    }
-
-    /// Remove a single chapter cache
-    pub async fn remove(
-        &self,
-        user_ns: &str,
-        book_key: &str,
-        chapter_key: &str,
-    ) -> anyhow::Result<()> {
-        let path = self.chapter_path(user_ns, book_key, chapter_key);
-        if path.exists() {
-            fs::remove_file(path).await?;
-        }
+        write_atomic(&path, value).await?;
         Ok(())
     }
 
@@ -63,6 +49,18 @@ impl FileCache {
     pub async fn exists(&self, user_ns: &str, book_key: &str, chapter_key: &str) -> bool {
         let path = self.chapter_path(user_ns, book_key, chapter_key);
         path.exists()
+    }
+
+    /// File names of all cached chapters of a book, to compare with `chapter_file_name`.
+    /// One directory listing is far cheaper than asking for thousands of chapters.
+    pub fn chapter_files(&self, user_ns: &str, book_key: &str) -> HashSet<OsString> {
+        std::fs::read_dir(self.book_path(user_ns, book_key))
+            .map(|entries| entries.flatten().map(|entry| entry.file_name()).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn chapter_file_name(chapter_key: &str) -> OsString {
+        format!("{}.txt", md5_hex(chapter_key)).into()
     }
 
     /// Remove all cache for a book (delete the book's cache directory)
@@ -83,9 +81,7 @@ impl FileCache {
 
     /// Get the file path for a specific chapter
     fn chapter_path(&self, user_ns: &str, book_key: &str, chapter_key: &str) -> PathBuf {
-        let name = md5_hex(chapter_key);
         self.book_path(user_ns, book_key)
-            .join(name)
-            .with_extension("txt")
+            .join(Self::chapter_file_name(chapter_key))
     }
 }

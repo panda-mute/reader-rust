@@ -97,13 +97,19 @@ pub async fn save_book_group_id(
         .book_url
         .ok_or_else(|| AppError::BadRequest("bookUrl required".to_string()))?;
     let gid = param.group_id.unwrap_or(0);
-    let mut book = state
+    let updated = state
         .book_service
-        .get_shelf_book(&user_ns, &url)
-        .await?
-        .ok_or_else(|| AppError::NotFound("Book not found".to_string()))?;
-    book.group = Some(gid);
-    state.book_service.save_book(&user_ns, book).await?;
+        .update_shelf_books(&user_ns, |book| {
+            let matched = book.book_url == url;
+            if matched {
+                book.group = Some(gid);
+            }
+            matched
+        })
+        .await?;
+    if updated == 0 {
+        return Err(AppError::NotFound("Book not found".to_string()));
+    }
     Ok(Json(ApiResponse::ok(serde_json::json!("success"))))
 }
 
@@ -130,13 +136,17 @@ pub async fn add_book_group_multi(
     // Here we should bitwise OR the group_id if it's bitfield, but reader original uses it as bitfield!
     // Wait! Original `legado` Reader uses bitwise grouping: book.group is a bitfield!
     // "addBookGroupMulti": books.forEach { it.group = it.group | groupId }
-    for url in urls {
-        if let Some(mut book) = state.book_service.get_shelf_book(&user_ns, &url).await? {
-            let cur = book.group.unwrap_or(0);
-            book.group = Some(cur | gid);
-            let _ = state.book_service.save_book(&user_ns, book).await;
-        }
-    }
+    state
+        .book_service
+        .update_shelf_books(&user_ns, |book| {
+            let matched = urls.contains(&book.book_url);
+            if matched {
+                let cur = book.group.unwrap_or(0);
+                book.group = Some(cur | gid);
+            }
+            matched
+        })
+        .await?;
     Ok(Json(ApiResponse::ok(serde_json::json!("success"))))
 }
 
@@ -153,12 +163,16 @@ pub async fn remove_book_group_multi(
     let urls = param.book_urls.unwrap_or_default();
     let gid = param.group_id.unwrap_or(0);
     // remove: book.group = book.group & ~groupId
-    for url in urls {
-        if let Some(mut book) = state.book_service.get_shelf_book(&user_ns, &url).await? {
-            let cur = book.group.unwrap_or(0);
-            book.group = Some(cur & !gid);
-            let _ = state.book_service.save_book(&user_ns, book).await;
-        }
-    }
+    state
+        .book_service
+        .update_shelf_books(&user_ns, |book| {
+            let matched = urls.contains(&book.book_url);
+            if matched {
+                let cur = book.group.unwrap_or(0);
+                book.group = Some(cur & !gid);
+            }
+            matched
+        })
+        .await?;
     Ok(Json(ApiResponse::ok(serde_json::json!("success"))))
 }

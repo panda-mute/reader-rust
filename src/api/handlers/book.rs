@@ -36,6 +36,7 @@ const MAX_AVAILABLE_RESULT_LIMIT: usize = 100;
 const DEFAULT_AVAILABLE_CONCURRENT_COUNT: usize = 8;
 const MAX_AVAILABLE_CONCURRENT_COUNT: usize = 20;
 const AVAILABLE_SOURCE_SSE_RESULT_LIMIT: usize = 5;
+const SHELF_COUNT_CONCURRENCY: usize = 8;
 
 #[derive(Debug, Deserialize)]
 pub struct SearchBookRequest {
@@ -93,6 +94,10 @@ pub struct ChapterListRequest {
 pub struct BookContentRequest {
     #[serde(rename = "chapterUrl", alias = "url", alias = "href")]
     pub chapter_url: Option<String>,
+    /// The book the chapter belongs to. Without it the owner is guessed from the URL,
+    /// which misses chapters cached for the book when the site's paths are unrelated.
+    #[serde(rename = "bookUrl")]
+    pub book_url: Option<String>,
     #[serde(rename = "bookSourceUrl", alias = "origin")]
     pub book_source_url: Option<String>,
     #[serde(rename = "bookSource")]
@@ -625,26 +630,18 @@ pub async fn get_chapter_list(
         ));
     };
 
-    // Check if we have cached chapters
-    if do_refresh {
-        let _ = state
-            .book_service
-            .delete_chapter_list_cache(&user_ns, &toc_url)
-            .await;
-    }
-
-    if !do_refresh {
-        if let Ok(Some(cached)) = state
-            .book_service
-            .load_chapter_list_cache(&user_ns, &toc_url)
-            .await
-        {
-            if !cached.is_empty() {
-                return Ok(Json(ApiResponse::ok(
-                    serde_json::to_value(cached).unwrap_or_default(),
-                )));
-            }
-        }
+    let cached = state
+        .book_service
+        .load_chapter_list_cache(&user_ns, &toc_url)
+        .await
+        .ok()
+        .flatten()
+        .filter(|chapters| !chapters.is_empty());
+    let has_cached = cached.is_some();
+    if let Some(cached) = cached.filter(|_| !do_refresh) {
+        return Ok(Json(ApiResponse::ok(
+            serde_json::to_value(cached).unwrap_or_default(),
+        )));
     }
 
     // Get first page of chapters (reusing detail page HTML when tocUrl == bookUrl)
@@ -660,17 +657,29 @@ pub async fn get_chapter_list(
             .await?
     };
 
-    // On explicit refresh, fetch remaining pages synchronously so user immediately gets the full TOC
-    if do_refresh && !pagination.pending_urls.is_empty() {
-        if let Ok(remaining) = state
-            .book_service
-            .fetch_remaining_chapters(pagination)
-            .await
-        {
-            let start_idx = chapters.len() as i32;
-            for (i, mut ch) in remaining.into_iter().enumerate() {
-                ch.index = start_idx + i as i32;
-                chapters.push(ch);
+    // On explicit refresh, fetch remaining pages synchronously so user immediately gets the full
+    // TOC. The cached TOC is only replaced by a complete one.
+    if do_refresh {
+        if chapters.is_empty() && has_cached {
+            return Err(AppError::BadRequest(
+                "书源未返回目录，已保留原有目录".to_string(),
+            ));
+        }
+        if !pagination.pending_urls.is_empty() {
+            match state
+                .book_service
+                .fetch_remaining_chapters(pagination)
+                .await
+            {
+                Ok(remaining) => chapters.extend(remaining),
+                Err(err) if has_cached => return Err(err),
+                Err(err) => {
+                    // Show what we have, but leave it uncached so the next visit retries.
+                    tracing::warn!("chapter list refresh is incomplete: {:?}", err);
+                    return Ok(Json(ApiResponse::ok(
+                        serde_json::to_value(chapters).unwrap_or_default(),
+                    )));
+                }
             }
         }
         let _ = state
@@ -693,39 +702,29 @@ pub async fn get_chapter_list(
         let state_clone = state.clone();
         let user_ns_clone = user_ns.clone();
         let toc_url_clone = toc_url.clone();
+        let mut all_chapters = chapters.clone();
 
         tokio::spawn(async move {
             tracing::debug!("starting background chapter fetch");
-            match state_clone
-                .book_service
-                .fetch_remaining_chapters(pagination)
-                .await
-            {
+            let service = &state_clone.book_service;
+            match service.fetch_remaining_chapters(pagination).await {
                 Ok(remaining) => {
-                    if !remaining.is_empty() {
-                        // Append to cache
-                        match state_clone
-                            .book_service
-                            .append_chapter_list_cache(&user_ns_clone, &toc_url_clone, &remaining)
-                            .await
-                        {
-                            Ok(all_chapters) => {
-                                tracing::debug!(
-                                    "background chapter fetch complete: {}",
-                                    all_chapters.len()
-                                );
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    "failed to append background chapters to cache: {:?}",
-                                    e
-                                );
-                            }
-                        }
+                    // Store the whole list instead of appending: two requests racing on a
+                    // cold cache would otherwise append the same pages twice.
+                    all_chapters.extend(remaining);
+                    if let Err(e) = service
+                        .save_chapter_list_cache(&user_ns_clone, &toc_url_clone, &all_chapters)
+                        .await
+                    {
+                        tracing::warn!("failed to cache background chapters: {:?}", e);
                     }
                 }
                 Err(e) => {
                     tracing::warn!("background chapter fetch failed: {:?}", e);
+                    // Drop the partial list so that the next visit retries.
+                    let _ = service
+                        .delete_chapter_list_cache(&user_ns_clone, &toc_url_clone)
+                        .await;
                 }
             }
         });
@@ -755,6 +754,9 @@ pub async fn get_book_content(
             if req.chapter_url.is_none() {
                 req.chapter_url = v.chapter_url;
             }
+            if req.book_url.is_none() {
+                req.book_url = v.book_url;
+            }
             if req.book_source_url.is_none() {
                 req.book_source_url = v.book_source_url;
             }
@@ -771,6 +773,7 @@ pub async fn get_book_content(
             for (k, v) in url::form_urlencoded::parse(s.as_bytes()) {
                 match k.as_ref() {
                     "chapterUrl" | "href" => req.chapter_url = Some(v.into_owned()),
+                    "bookUrl" => req.book_url = Some(v.into_owned()),
                     "bookSourceUrl" | "origin" => req.book_source_url = Some(v.into_owned()),
                     "index" => req.index = v.parse().ok(),
                     "refresh" => req.refresh = v.parse().ok(),
@@ -855,14 +858,6 @@ pub async fn get_book_content(
                 .await?;
             let toc_url = book_info.toc_url.as_deref().unwrap_or(url);
 
-            // If refresh is requested, delete chapter list cache first
-            if do_refresh {
-                let _ = state
-                    .book_service
-                    .delete_chapter_list_cache(&user_ns, toc_url)
-                    .await;
-            }
-
             let mut chapters = state
                 .book_service
                 .get_chapter_list_with_cache(&user_ns, &source, toc_url, do_refresh)
@@ -892,8 +887,12 @@ pub async fn get_book_content(
             }
             (url.clone(), chapters[idx].url.clone())
         } else {
-            // url is chapterUrl, try to find book_url from shelf
-            let book_url = if let Ok(Some(shelf_book)) = state
+            // url is chapterUrl; use the given book, else try to find it on the shelf
+            let book_url = if let Some(book_url) =
+                req.book_url.as_deref().filter(|url| !url.trim().is_empty())
+            {
+                repair_encoded_url(book_url)
+            } else if let Ok(Some(shelf_book)) = state
                 .book_service
                 .get_shelf_book_by_chapter(&user_ns, url)
                 .await
@@ -917,18 +916,16 @@ pub async fn get_book_content(
     )
     .await?;
 
-    // If refresh is requested, delete this chapter's cache before fetching
-    if do_refresh {
-        let _ = state
-            .book_service
-            .delete_book_cache(&user_ns, &book_url)
-            .await;
-    }
-
-    let content = state
-        .book_service
-        .get_content(&user_ns, &book_url, &source, &chapter_url)
-        .await?;
+    let service = &state.book_service;
+    let content = if do_refresh {
+        service
+            .refresh_content(&user_ns, &book_url, &source, &chapter_url)
+            .await?
+    } else {
+        service
+            .get_content(&user_ns, &book_url, &source, &chapter_url)
+            .await?
+    };
     Ok(Json(ApiResponse::ok(serde_json::Value::String(content))))
 }
 
@@ -1433,36 +1430,20 @@ pub async fn save_book_progress(
         .await?
         .ok_or_else(|| AppError::BadRequest("书籍未加入书架".to_string()))?;
 
-    let mut updated = shelf_book.clone();
-    let mut chapter_title: Option<String> = None;
-    if is_local_txt_origin(&shelf_book.origin) || is_local_txt_url(&shelf_book.book_url) {
-        if let Ok(chapters) = state
+    let chapters = if is_local_txt_origin(&shelf_book.origin)
+        || is_local_txt_url(&shelf_book.book_url)
+    {
+        state
             .local_txt_book_service
             .get_chapter_list(&user_ns, &shelf_book.book_url)
             .await
-        {
-            if index >= 0 && (index as usize) < chapters.len() {
-                chapter_title = Some(chapters[index as usize].title.clone());
-            }
-            updated.total_chapter_num = Some(chapters.len() as i32);
-            if let Some(last) = chapters.last() {
-                updated.latest_chapter_title = Some(last.title.clone());
-            }
-        }
+            .ok()
     } else if is_local_epub_origin(&shelf_book.origin) || is_local_epub_url(&shelf_book.book_url) {
-        if let Ok(chapters) = state
+        state
             .local_epub_book_service
             .get_chapter_list(&user_ns, &shelf_book.book_url)
             .await
-        {
-            if index >= 0 && (index as usize) < chapters.len() {
-                chapter_title = Some(chapters[index as usize].title.clone());
-            }
-            updated.total_chapter_num = Some(chapters.len() as i32);
-            if let Some(last) = chapters.last() {
-                updated.latest_chapter_title = Some(last.title.clone());
-            }
-        }
+            .ok()
     } else if let (Some(toc_url), Ok(Some(source))) = (
         shelf_book.toc_url.clone(),
         state
@@ -1470,30 +1451,41 @@ pub async fn save_book_progress(
             .get(&user_ns, &shelf_book.origin)
             .await,
     ) {
-        if let Ok(chapters) = state
+        state
             .book_service
             .get_chapter_list(&user_ns, &source, &toc_url)
             .await
-        {
-            if index >= 0 && (index as usize) < chapters.len() {
-                chapter_title = Some(chapters[index as usize].title.clone());
-            }
-            updated.total_chapter_num = Some(chapters.len() as i32);
-            if let Some(last) = chapters.last() {
-                updated.latest_chapter_title = Some(last.title.clone());
-            }
-        }
-    }
-    updated.dur_chapter_index = Some(index);
-    updated.dur_chapter_time = Some(crate::util::time::now_ts());
-    if let Some(title) = chapter_title {
-        updated.dur_chapter_title = Some(title);
-    }
-    if let Some(pos) = req.position {
-        updated.dur_chapter_pos = Some(pos);
-    }
+            .ok()
+    } else {
+        None
+    };
 
-    let _ = state.book_service.save_book(&user_ns, updated).await?;
+    let updated = state
+        .book_service
+        .update_shelf_books(&user_ns, |book| {
+            if book.book_url != shelf_book.book_url {
+                return false;
+            }
+            if let Some(chapters) = &chapters {
+                book.total_chapter_num = Some(chapters.len() as i32);
+                if let Some(last) = chapters.last() {
+                    book.latest_chapter_title = Some(last.title.clone());
+                }
+                if let Some(chapter) = usize::try_from(index).ok().and_then(|i| chapters.get(i)) {
+                    book.dur_chapter_title = Some(chapter.title.clone());
+                }
+            }
+            book.dur_chapter_index = Some(index);
+            book.dur_chapter_time = Some(crate::util::time::now_ts());
+            if let Some(pos) = req.position {
+                book.dur_chapter_pos = Some(pos);
+            }
+            true
+        })
+        .await?;
+    if updated == 0 {
+        return Err(AppError::BadRequest("书籍未加入书架".to_string()));
+    }
     Ok(Json(ApiResponse::ok(serde_json::json!(""))))
 }
 
@@ -1532,60 +1524,35 @@ pub async fn get_shelf_book_with_cache_info(
         .await
         .map_err(|_| AppError::BadRequest("NEED_LOGIN".to_string()))?;
     let books = state.book_service.get_bookshelf(&user_ns).await?;
-    let mut result: Vec<Value> = Vec::with_capacity(books.len());
+    let service = &state.book_service;
+    let user = user_ns.as_str();
+    let counted: Vec<(Book, Option<usize>)> = futures::stream::iter(books)
+        .map(|book| async move {
+            let count = if is_local_book(&book) {
+                Some(cache_count_for_shelf_display(&book, 0))
+            } else {
+                service.cached_chapter_count(user, &book).await
+            };
+            (book, count)
+        })
+        .buffered(SHELF_COUNT_CONCURRENCY)
+        .collect()
+        .await;
+
+    let mut result: Vec<Value> = Vec::with_capacity(counted.len());
     let mut prefetch_books = Vec::new();
-
-    for book in books {
-        let mut cached_count = 0usize;
-
-        if is_local_book(&book) {
-            let mut val = serde_json::to_value(&book).unwrap_or(serde_json::json!({}));
-            if let Value::Object(ref mut map) = val {
-                map.insert(
-                    "cachedChapterCount".to_string(),
-                    serde_json::json!(cache_count_for_shelf_display(&book, cached_count)),
-                );
-            }
-            result.push(val);
-            continue;
-        }
-
-        let candidate_toc_urls = if let Some(toc_url) = &book.toc_url {
-            vec![toc_url.clone(), book.book_url.clone()]
-        } else {
-            vec![book.book_url.clone()]
-        };
-
-        let mut found_cached_chapters = false;
-        for toc_url in candidate_toc_urls {
-            if let Ok(Some(chapters)) = state
-                .book_service
-                .load_chapter_list_cache(&user_ns, &toc_url)
-                .await
-            {
-                let urls: Vec<String> = chapters.into_iter().map(|c| c.url).collect();
-                cached_count = state
-                    .book_service
-                    .cached_chapter_count(&user_ns, &book.book_url, &urls)
-                    .await
-                    .unwrap_or(0);
-                found_cached_chapters = true;
-                break;
-            }
-        }
-
-        if !found_cached_chapters {
-            prefetch_books.push(book.clone());
-        }
-
+    for (book, count) in counted {
         let mut val = serde_json::to_value(&book).unwrap_or(serde_json::json!({}));
         if let Value::Object(ref mut map) = val {
             map.insert(
                 "cachedChapterCount".to_string(),
-                serde_json::json!(cached_count),
+                serde_json::json!(count.unwrap_or(0)),
             );
         }
         result.push(val);
+        if count.is_none() {
+            prefetch_books.push(book);
+        }
     }
 
     if !prefetch_books.is_empty() {
@@ -1639,7 +1606,18 @@ pub async fn get_book_cover(
             let headers = resp.headers_mut();
             headers.insert(
                 header::CACHE_CONTROL,
-                header::HeaderValue::from_static("86400"),
+                header::HeaderValue::from_static("public, max-age=86400"),
+            );
+            // An SVG opened directly is a document of this origin and could run scripts.
+            headers.insert(
+                header::CONTENT_SECURITY_POLICY,
+                header::HeaderValue::from_static(
+                    "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox",
+                ),
+            );
+            headers.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                header::HeaderValue::from_static("nosniff"),
             );
             if let Ok(v) = header::HeaderValue::from_str(&content_type) {
                 headers.insert(header::CONTENT_TYPE, v);
@@ -1721,7 +1699,7 @@ pub async fn cache_book_sse(
         .or(req.book_url)
         .ok_or_else(|| AppError::BadRequest("url required".to_string()))?;
     let refresh = req.refresh.unwrap_or(0) > 0;
-    let concurrent = req.concurrent_count.unwrap_or(24).max(1) as usize;
+    let concurrent = req.concurrent_count.unwrap_or(24).clamp(1, 24) as usize;
 
     let book = state
         .book_service
@@ -1778,15 +1756,17 @@ pub async fn cache_book_sse(
 
     tokio::spawn(async move {
         let mut cached_count = 0usize;
-        if !refresh {
-            for ch in &chapters {
-                if state_clone
+        let mut pending = Vec::with_capacity(chapters.len());
+        for ch in chapters {
+            if !refresh
+                && state_clone
                     .book_service
                     .is_chapter_cached(&user_ns_clone, &book_url_clone, &ch.url)
                     .await
-                {
-                    cached_count += 1;
-                }
+            {
+                cached_count += 1;
+            } else {
+                pending.push(ch.url);
             }
         }
         let mut success = 0usize;
@@ -1804,46 +1784,24 @@ pub async fn cache_book_sse(
             )
             .await;
 
-        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(concurrent));
-        let mut tasks: FuturesUnordered<_> = FuturesUnordered::new();
-        for ch in chapters {
-            let already_cached = !refresh
-                && state_clone
-                    .book_service
-                    .is_chapter_cached(&user_ns_clone, &book_url_clone, &ch.url)
-                    .await;
-            if already_cached {
-                continue;
-            }
-            let permit = match sem.clone().acquire_owned().await {
-                Ok(p) => p,
-                Err(_) => {
-                    failed += 1;
-                    continue;
+        let service = &state_clone.book_service;
+        let mut results = futures::stream::iter(pending)
+            .map(|url| {
+                let (user_ns, book_url, source) = (&user_ns_clone, &book_url_clone, &source_clone);
+                async move {
+                    service
+                        .cache_chapter(user_ns, book_url, source, &url, refresh)
+                        .await
                 }
-            };
-            let svc = state_clone.book_service.clone();
-            let src = source_clone.clone();
-            let url = ch.url.clone();
-            let b_url = book_url_clone.clone();
-            let refresh_flag = refresh;
-            let u_ns = user_ns_clone.clone();
-            tasks.push(tokio::spawn(async move {
-                let _permit = permit;
-                svc.cache_chapter(&u_ns, &b_url, &src, &url, refresh_flag)
-                    .await
-            }));
-        }
+            })
+            .buffer_unordered(concurrent);
 
-        while let Some(task) = tasks.next().await {
-            match task {
-                Ok(Ok(_)) => {
-                    success += 1;
-                    cached_count += 1;
-                }
-                _ => {
-                    failed += 1;
-                }
+        while let Some(result) = results.next().await {
+            if result.is_ok() {
+                success += 1;
+                cached_count += 1;
+            } else {
+                failed += 1;
             }
             let _ = tx
                 .send(
@@ -2785,7 +2743,7 @@ fn json_msg(msg: &str) -> String {
     serde_json::json!({"msg": msg}).to_string()
 }
 
-async fn resolve_book_source(
+pub(super) async fn resolve_book_source(
     state: &AppState,
     user_ns: &str,
     book_source_url: Option<String>,
@@ -3066,7 +3024,7 @@ fn cache_count_for_shelf_display(book: &Book, cached_count: usize) -> usize {
     }
 }
 
-fn is_local_book(book: &Book) -> bool {
+pub(super) fn is_local_book(book: &Book) -> bool {
     is_local_txt_origin(&book.origin)
         || is_local_txt_url(&book.book_url)
         || is_local_epub_origin(&book.origin)

@@ -1,5 +1,5 @@
 use crate::crawler::{
-    fetcher::{fetch, FetchResponse, RequestSpec, StrResponse},
+    fetcher::{fetch, read_body, FetchResponse, RequestSpec, StrResponse},
     http_client::HttpClient,
     url_analyzer::analyze_url,
 };
@@ -13,8 +13,11 @@ use crate::model::{
 use crate::parser::js::{eval_js, eval_js_with_bindings, with_js_lib};
 use crate::parser::rule_engine::RuleEngine;
 use crate::storage::cache::file_cache::FileCache;
+use crate::storage::fs::atomic::{write_atomic, write_atomic_durable};
 use crate::util::hash::md5_hex;
+use crate::util::keyed_lock::KeyedLocks;
 use crate::util::text::{normalize_source_url, repair_encoded_url};
+use futures::{StreamExt, TryStreamExt};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -22,6 +25,12 @@ use std::sync::{Arc, Mutex};
 use tokio::fs;
 use tokio::sync::RwLock;
 use tokio::time::{sleep, Duration, Instant};
+
+/// Catalog pages requested at once when a source lists them all up front.
+/// Sources with a `concurrentRate` are still throttled by the rate limiter.
+const TOC_PAGE_CONCURRENCY: usize = 4;
+
+const MAX_COVER_BYTES: usize = 10 * 1024 * 1024;
 
 /// State for background chapter fetching
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -43,6 +52,10 @@ pub struct BookService {
     storage_dir: PathBuf,
     source_cookies: Arc<RwLock<HashMap<String, String>>>,
     rate_states: Arc<Mutex<HashMap<String, RateState>>>,
+    /// Serializes read-modify-write of each user's bookshelf file.
+    shelf_locks: KeyedLocks,
+    /// Collapses concurrent requests for the same chapter into one fetch.
+    content_locks: KeyedLocks,
 }
 
 #[derive(Clone, Default)]
@@ -91,6 +104,8 @@ impl BookService {
             storage_dir,
             source_cookies: Arc::new(RwLock::new(HashMap::new())),
             rate_states: Arc::new(Mutex::new(HashMap::new())),
+            shelf_locks: KeyedLocks::default(),
+            content_locks: KeyedLocks::default(),
         }
     }
 
@@ -550,8 +565,8 @@ impl BookService {
                 }
             }
         }
-        let (chapters, _) = self
-            .get_chapter_list_with_pagination(user_ns, source, toc_url)
+        let chapters = self
+            .fetch_full_chapter_list(user_ns, source, toc_url)
             .await?;
         // Save to cache
         let _ = self
@@ -609,12 +624,14 @@ impl BookService {
                 if u == &actual_visited_url || u == toc_url {
                     return false;
                 }
-                // Filter out URLs with the same path but different domain
-                // This handles cases like m.22biqu.com vs m.22biqu.net
+                // Filter out the same page on a different domain, e.g. m.22biqu.com
+                // vs m.22biqu.net. The query must match too: `?page=2` is a new page.
                 if let (Ok(parsed_u), Ok(parsed_visited)) =
                     (url::Url::parse(u), url::Url::parse(&actual_visited_url))
                 {
-                    if parsed_u.path() == parsed_visited.path() {
+                    if parsed_u.path() == parsed_visited.path()
+                        && parsed_u.query() == parsed_visited.query()
+                    {
                         return false;
                     }
                 }
@@ -654,25 +671,28 @@ impl BookService {
             .collect();
 
         if pending_urls.len() > 1 {
-            // Multiple URLs from option dropdown - fetch all pages
-            for url in pending_urls {
-                if visited_page_urls.contains(&url) {
-                    continue;
-                }
-                visited_page_urls.insert(url.clone());
+            // Multiple URLs from option dropdown - fetch all pages, keeping their order
+            let page_urls: Vec<String> = pending_urls
+                .into_iter()
+                .filter(|url| visited_page_urls.insert(url.clone()))
+                .collect();
+            let source = &pagination.source;
+            let user_ns = pagination.user_ns.as_str();
+            let pages: Vec<(String, Vec<BookChapter>)> = futures::stream::iter(page_urls)
+                .map(|url| async move {
+                    let res = self
+                        .fetch_source_url(user_ns, source, &url, &source.book_source_url)
+                        .await?;
+                    let (chapters, _) = self
+                        .parse_chapter_list_blocking(source, res.body, res.url)
+                        .await?;
+                    Ok::<_, AppError>((url, chapters))
+                })
+                .buffered(TOC_PAGE_CONCURRENCY)
+                .try_collect()
+                .await?;
 
-                let res = self
-                    .fetch_source_url(
-                        &pagination.user_ns,
-                        &pagination.source,
-                        &url,
-                        &pagination.source.book_source_url,
-                    )
-                    .await?;
-                let (chapters, _) = self
-                    .parse_chapter_list_blocking(&pagination.source, res.body, res.url)
-                    .await?;
-
+            for (url, chapters) in pages {
                 // Check if this page is a duplicate (all chapters already seen)
                 // This handles cases where the first page URL differs from toc_url (e.g., different domain)
                 let all_seen = chapters
@@ -749,108 +769,25 @@ impl BookService {
         Ok(all_chapters)
     }
 
-    async fn get_chapter_list_with_pagination(
+    async fn fetch_full_chapter_list(
         &self,
         user_ns: &str,
         source: &BookSource,
         toc_url: &str,
-    ) -> Result<(Vec<BookChapter>, Vec<String>), AppError> {
-        let mut all_chapters = Vec::new();
-        let mut visited_page_urls = std::collections::HashSet::new();
-        let mut seen_chapter_urls = std::collections::HashSet::new();
-        let mut chapter_index = 0i32;
-
-        // Fetch first page
-        let res = self
-            .fetch_source_url(user_ns, source, toc_url, &source.book_source_url)
-            .await?;
-        let (chapters, next_urls) = self
-            .parse_chapter_list_blocking(source, res.body, res.url)
+    ) -> Result<Vec<BookChapter>, AppError> {
+        let (mut chapters, mut pagination) = self
+            .get_chapter_list_first_page(user_ns, source, toc_url)
             .await?;
 
-        visited_page_urls.insert(toc_url.to_string());
-
-        // Add first page chapters with deduplication
-        for mut ch in chapters {
-            if seen_chapter_urls.contains(&ch.url) {
-                continue;
-            }
-            seen_chapter_urls.insert(ch.url.clone());
-            ch.index = chapter_index;
-            all_chapters.push(ch);
-            chapter_index += 1;
+        let mut seen = HashSet::new();
+        chapters.retain(|ch| seen.insert(ch.url.clone()));
+        for (index, chapter) in chapters.iter_mut().enumerate() {
+            chapter.index = index as i32;
         }
+        pagination.next_index = chapters.len() as i32;
 
-        // Determine how to handle pagination
-        // Filter out already visited URLs
-        let pending_urls: Vec<String> = next_urls
-            .into_iter()
-            .filter(|u| !visited_page_urls.contains(u))
-            .collect();
-
-        if pending_urls.len() > 1 {
-            // Multiple URLs from option dropdown - fetch all pages
-            for url in pending_urls {
-                if visited_page_urls.contains(&url) {
-                    continue;
-                }
-                visited_page_urls.insert(url.clone());
-
-                let res = self
-                    .fetch_source_url(user_ns, source, &url, &source.book_source_url)
-                    .await?;
-                let (chapters, _) = self
-                    .parse_chapter_list_blocking(source, res.body, res.url)
-                    .await?;
-
-                for mut ch in chapters {
-                    if seen_chapter_urls.contains(&ch.url) {
-                        continue;
-                    }
-                    seen_chapter_urls.insert(ch.url.clone());
-                    ch.index = chapter_index;
-                    all_chapters.push(ch);
-                    chapter_index += 1;
-                }
-            }
-        } else if pending_urls.len() == 1 {
-            // Single next page link - follow sequentially
-            let mut current_url = pending_urls[0].clone();
-            loop {
-                if visited_page_urls.contains(&current_url) {
-                    break;
-                }
-                visited_page_urls.insert(current_url.clone());
-
-                let res = self
-                    .fetch_source_url(user_ns, source, &current_url, &source.book_source_url)
-                    .await?;
-                let (chapters, next_urls) = self
-                    .parse_chapter_list_blocking(source, res.body, res.url)
-                    .await?;
-
-                for mut ch in chapters {
-                    if seen_chapter_urls.contains(&ch.url) {
-                        continue;
-                    }
-                    seen_chapter_urls.insert(ch.url.clone());
-                    ch.index = chapter_index;
-                    all_chapters.push(ch);
-                    chapter_index += 1;
-                }
-
-                // Get next page
-                let next = next_urls
-                    .into_iter()
-                    .find(|u| !visited_page_urls.contains(u));
-                match next {
-                    Some(url) if !url.is_empty() => current_url = url,
-                    _ => break,
-                }
-            }
-        }
-
-        Ok((all_chapters, visited_page_urls.into_iter().collect()))
+        chapters.extend(self.fetch_remaining_chapters(pagination).await?);
+        Ok(chapters)
     }
 
     pub async fn get_content(
@@ -860,15 +797,52 @@ impl BookService {
         source: &BookSource,
         chapter_url: &str,
     ) -> Result<String, AppError> {
+        self.load_content(user_ns, book_url, source, chapter_url, false)
+            .await
+    }
+
+    /// Fetch a chapter again even if it is cached. The cached copy is replaced
+    /// only once new content has arrived, so a failed refresh loses nothing.
+    pub async fn refresh_content(
+        &self,
+        user_ns: &str,
+        book_url: &str,
+        source: &BookSource,
+        chapter_url: &str,
+    ) -> Result<String, AppError> {
+        self.load_content(user_ns, book_url, source, chapter_url, true)
+            .await
+    }
+
+    async fn load_content(
+        &self,
+        user_ns: &str,
+        book_url: &str,
+        source: &BookSource,
+        chapter_url: &str,
+        refresh: bool,
+    ) -> Result<String, AppError> {
         let book_key = md5_hex(book_url);
         tracing::debug!(
             "get_content called, chapter_url={}, book_key={}",
             chapter_url,
             book_key
         );
-        if let Ok(Some(cached)) = self.cache.get(user_ns, &book_key, chapter_url).await {
-            tracing::debug!("get_content returning cached content, len={}", cached.len());
-            return Ok(cached);
+        if !refresh {
+            if let Ok(Some(cached)) = self.cache.get(user_ns, &book_key, chapter_url).await {
+                tracing::debug!("get_content returning cached content, len={}", cached.len());
+                return Ok(cached);
+            }
+        }
+        let _guard = self
+            .content_locks
+            .lock(format!("{user_ns}\n{book_key}\n{chapter_url}"))
+            .await;
+        if !refresh {
+            // Another request may have fetched this chapter while we waited.
+            if let Ok(Some(cached)) = self.cache.get(user_ns, &book_key, chapter_url).await {
+                return Ok(cached);
+            }
         }
         tracing::debug!("get_content cache miss, fetching from network");
 
@@ -1034,6 +1008,7 @@ impl BookService {
             return Err(AppError::BadRequest("bookUrl required".to_string()));
         }
 
+        let _guard = self.shelf_locks.lock(user_ns).await;
         let mut list = self.read_bookshelf(user_ns).await?;
         let mut exist_idx: Option<usize> = None;
         for (i, b) in list.iter().enumerate() {
@@ -1087,11 +1062,31 @@ impl BookService {
             }
             normalized.push(book);
         }
+        let _guard = self.shelf_locks.lock(user_ns).await;
         self.write_bookshelf(user_ns, &normalized).await?;
         Ok(normalized)
     }
 
+    /// Edit shelf books in place. `edit` returns whether it changed the book.
+    ///
+    /// Prefer this over `get_shelf_book` + `save_book`, which writes back a whole
+    /// stale copy and undoes any change made to the book in between.
+    pub async fn update_shelf_books(
+        &self,
+        user_ns: &str,
+        mut edit: impl FnMut(&mut Book) -> bool,
+    ) -> Result<usize, AppError> {
+        let _guard = self.shelf_locks.lock(user_ns).await;
+        let mut list = self.read_bookshelf(user_ns).await?;
+        let changed = list.iter_mut().filter_map(|b| edit(b).then_some(())).count();
+        if changed > 0 {
+            self.write_bookshelf(user_ns, &list).await?;
+        }
+        Ok(changed)
+    }
+
     pub async fn delete_book(&self, user_ns: &str, book: &Book) -> Result<bool, AppError> {
+        let _guard = self.shelf_locks.lock(user_ns).await;
         let mut list = self.read_bookshelf(user_ns).await?;
         let orig_len = list.len();
         let removed: Vec<Book> = list
@@ -1111,6 +1106,7 @@ impl BookService {
     }
 
     pub async fn delete_books(&self, user_ns: &str, books: Vec<Book>) -> Result<usize, AppError> {
+        let _guard = self.shelf_locks.lock(user_ns).await;
         let mut list = self.read_bookshelf(user_ns).await?;
         let mut deleted = 0usize;
         let mut removed_books: Vec<Book> = Vec::new();
@@ -1136,20 +1132,30 @@ impl BookService {
         Ok(deleted)
     }
 
-    pub async fn cached_chapter_count(
-        &self,
-        user_ns: &str,
-        book_url: &str,
-        chapter_urls: &[String],
-    ) -> Result<usize, AppError> {
-        let book_key = md5_hex(book_url);
-        let mut count = 0usize;
-        for url in chapter_urls {
-            if self.cache.exists(user_ns, &book_key, url).await {
-                count += 1;
+    /// How many chapters of the book's catalog are cached, or `None` without a catalog.
+    pub async fn cached_chapter_count(&self, user_ns: &str, book: &Book) -> Option<usize> {
+        let catalog = [book.toc_url.as_deref(), Some(book.book_url.as_str())]
+            .into_iter()
+            .flatten()
+            .map(|toc_url| self.chapter_list_cache_path(user_ns, toc_url))
+            .find(|path| path.exists())?;
+        let cache = self.cache.clone();
+        let user_ns = user_ns.to_string();
+        let book_key = md5_hex(&book.book_url);
+        tokio::task::spawn_blocking(move || {
+            let files = cache.chapter_files(&user_ns, &book_key);
+            if files.is_empty() {
+                return Some(0);
             }
-        }
-        Ok(count)
+            let chapters: Vec<BookChapter> =
+                serde_json::from_slice(&std::fs::read(catalog).ok()?).ok()?;
+            let is_cached =
+                |chapter: &&BookChapter| files.contains(&FileCache::chapter_file_name(&chapter.url));
+            Some(chapters.iter().filter(is_cached).count())
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     pub async fn cache_chapter(
@@ -1160,16 +1166,13 @@ impl BookService {
         chapter_url: &str,
         refresh: bool,
     ) -> Result<(), AppError> {
-        let book_key = md5_hex(book_url);
-        if refresh {
-            let _ = self.cache.remove(user_ns, &book_key, chapter_url).await;
-        }
-        let _ = self
-            .get_content(user_ns, book_url, source, chapter_url)
+        self.load_content(user_ns, book_url, source, chapter_url, refresh)
             .await?;
         Ok(())
     }
 
+    /// Fetch a cover through the disk cache. Only images are returned: anyone can call
+    /// this with any address, so other content must not come back from this origin.
     pub async fn get_cover(&self, user_ns: &str, url: &str) -> Result<(Vec<u8>, String), AppError> {
         let ext = file_ext_from_url(url).unwrap_or_else(|| "png".to_string());
         let name = md5_hex(url);
@@ -1179,17 +1182,11 @@ impl BookService {
             .join(user_ns)
             .join("cover")
             .join(format!("{}.{}", name, ext));
-        if path.exists() {
-            let data = fs::read(&path)
-                .await
-                .map_err(|e| AppError::Internal(e.into()))?;
-            let content_type = content_type_from_ext(&ext);
-            return Ok((data, content_type));
-        }
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .await
-                .map_err(|e| AppError::Internal(e.into()))?;
+        if let Ok(data) = fs::read(&path).await {
+            // Error pages saved as covers by earlier versions are fetched again.
+            if let Some(content_type) = image_content_type(&data, content_type_from_ext(&ext)) {
+                return Ok((data, content_type));
+            }
         }
 
         // Extract referer from URL for anti-hotlinking bypass
@@ -1214,18 +1211,19 @@ impl BookService {
         if !res.status().is_success() {
             return Err(AppError::NotFound("cover not found".to_string()));
         }
-        let content_type = res
+        let declared = res
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string())
             .unwrap_or_else(|| content_type_from_ext(&ext));
-        let bytes = res
-            .bytes()
+        let not_an_image = || AppError::NotFound("cover is not an image".to_string());
+        let bytes = read_body(res, MAX_COVER_BYTES)
             .await
             .map_err(|e| AppError::Internal(e.into()))?
-            .to_vec();
-        let _ = fs::write(&path, &bytes).await;
+            .ok_or_else(not_an_image)?;
+        let content_type = image_content_type(&bytes, declared).ok_or_else(not_an_image)?;
+        let _ = write_atomic(&path, &bytes).await;
         Ok((bytes, content_type))
     }
 
@@ -1253,13 +1251,8 @@ impl BookService {
         list: &Vec<SearchBook>,
     ) -> Result<(), AppError> {
         let path = self.book_source_cache_path(user_ns, book_url);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .await
-                .map_err(|e| AppError::Internal(e.into()))?;
-        }
         let data = serde_json::to_string(list).map_err(|e| AppError::BadRequest(e.to_string()))?;
-        fs::write(&path, data)
+        write_atomic(&path, data)
             .await
             .map_err(|e| AppError::Internal(e.into()))?;
         Ok(())
@@ -1314,7 +1307,8 @@ impl BookService {
                     path.display(),
                     recovered.len()
                 );
-                self.write_bookshelf(user_ns, &recovered).await?;
+                // Not written back here: this may run without the shelf lock. The
+                // next edit stores the repaired list.
                 recovered
             }
         };
@@ -1326,13 +1320,8 @@ impl BookService {
 
     async fn write_bookshelf(&self, user_ns: &str, list: &Vec<Book>) -> Result<(), AppError> {
         let path = self.bookshelf_path(user_ns);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .await
-                .map_err(|e| AppError::Internal(e.into()))?;
-        }
         let data = serde_json::to_string(list).map_err(|e| AppError::BadRequest(e.to_string()))?;
-        fs::write(&path, data)
+        write_atomic_durable(&path, data)
             .await
             .map_err(|e| AppError::Internal(e.into()))?;
         Ok(())
@@ -1369,41 +1358,19 @@ impl BookService {
         &self,
         user_ns: &str,
         toc_url: &str,
-        chapters: &Vec<BookChapter>,
+        chapters: &[BookChapter],
     ) -> Result<(), AppError> {
-        let path = self.chapter_list_cache_path(user_ns, toc_url);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .await
-                .map_err(|e| AppError::Internal(e.into()))?;
+        // An empty catalog means the source failed; never let it replace a good one.
+        if chapters.is_empty() {
+            return Ok(());
         }
+        let path = self.chapter_list_cache_path(user_ns, toc_url);
         let data =
             serde_json::to_string(chapters).map_err(|e| AppError::BadRequest(e.to_string()))?;
-        fs::write(&path, data)
+        write_atomic(&path, data)
             .await
             .map_err(|e| AppError::Internal(e.into()))?;
         Ok(())
-    }
-
-    pub async fn append_chapter_list_cache(
-        &self,
-        user_ns: &str,
-        toc_url: &str,
-        new_chapters: &Vec<BookChapter>,
-    ) -> Result<Vec<BookChapter>, AppError> {
-        let mut existing = self
-            .load_chapter_list_cache(user_ns, toc_url)
-            .await?
-            .unwrap_or_default();
-        let start_index = existing.len() as i32;
-        for (i, ch) in new_chapters.iter().enumerate() {
-            let mut ch = ch.clone();
-            ch.index = start_index + i as i32;
-            existing.push(ch);
-        }
-        self.save_chapter_list_cache(user_ns, toc_url, &existing)
-            .await?;
-        Ok(existing)
     }
 
     pub async fn delete_chapter_list_cache(
@@ -1827,11 +1794,38 @@ fn file_ext_from_url(url: &str) -> Option<String> {
     let url = url.split('#').next().unwrap_or(url);
     let pos = url.rfind('.')?;
     let ext = &url[pos + 1..];
-    if ext.len() > 0 && ext.len() <= 8 {
+    // The extension becomes part of a file name, so path separators must not pass.
+    if (1..=8).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
         Some(ext.to_ascii_lowercase())
     } else {
         None
     }
+}
+
+/// The image type of `bytes`, preferring what they are over what the server claims,
+/// or `None` if this is no image.
+fn image_content_type(bytes: &[u8], declared: String) -> Option<String> {
+    let known = match bytes {
+        [0x89, b'P', b'N', b'G', ..] => "image/png",
+        [0xFF, 0xD8, 0xFF, ..] => "image/jpeg",
+        [b'G', b'I', b'F', b'8', ..] => "image/gif",
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => "image/webp",
+        [b'B', b'M', ..] => "image/bmp",
+        [_, _, _, _, b'f', b't', b'y', b'p', b'a', b'v', b'i', ..] => "image/avif",
+        _ => {
+            let start = String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]).to_lowercase();
+            let is_svg = start.contains("<svg") && !start.contains("<html");
+            let is_markup = start.trim_start_matches('\u{feff}').trim_start().starts_with('<');
+            let is_image = declared.trim().to_ascii_lowercase().starts_with("image/");
+            return match (is_svg, is_markup) {
+                (true, _) => Some("image/svg+xml".to_string()),
+                // Usually an error page, whatever the server calls it.
+                (false, true) => None,
+                (false, false) => (is_image && !bytes.is_empty()).then_some(declared),
+            };
+        }
+    };
+    Some(known.to_string())
 }
 
 fn content_type_from_ext(ext: &str) -> String {

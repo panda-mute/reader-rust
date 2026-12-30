@@ -72,3 +72,7 @@ LOG_LEVEL=info
 SERVER_PORT=80
 cargo run --release
 ```
+
+## 备份数据库
+
+SQLite 以 WAL 模式运行，运行期间最新的数据可能还在 `reader.db-wal` 中。复制数据库前请先停止服务，或者把 `reader.db`、`reader.db-wal`、`reader.db-shm` 一起复制。数据目录需要放在本地磁盘上，WAL 不支持 NFS、SMB 等网络文件系统。

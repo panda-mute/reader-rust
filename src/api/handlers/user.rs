@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use tokio::fs;
 
 use crate::error::error::{ApiResponse, AppError};
+use crate::storage::fs::atomic::{safe_file_name, write_atomic};
 
 #[derive(Debug, Deserialize)]
 pub struct LoginRequest {
@@ -336,7 +337,10 @@ pub async fn upload_file(
     let mut file_type = "images".to_string();
     if let Some(t) = q.file_type.as_deref() {
         if !t.is_empty() {
-            file_type = t.to_string();
+            file_type = safe_file_name(t)
+                .filter(|name| *name == t)
+                .ok_or_else(|| AppError::BadRequest("非法路径".to_string()))?
+                .to_string();
         }
     }
     while let Some(field) = multipart
@@ -346,8 +350,9 @@ pub async fn upload_file(
     {
         let name = field
             .file_name()
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| "file".to_string());
+            .and_then(safe_file_name)
+            .unwrap_or("file")
+            .to_string();
         let data = field
             .bytes()
             .await
@@ -356,11 +361,8 @@ pub async fn upload_file(
             .join("assets")
             .join(&user_ns)
             .join(&file_type);
-        fs::create_dir_all(&dir)
-            .await
-            .map_err(|e| AppError::Internal(e.into()))?;
         let path = dir.join(&name);
-        fs::write(&path, data)
+        write_atomic(&path, data)
             .await
             .map_err(|e| AppError::Internal(e.into()))?;
         let url = format!("/assets/{}/{}/{}", user_ns, file_type, name);
@@ -392,7 +394,7 @@ pub async fn delete_file(
         return Ok(Json(ApiResponse::err("请输入文件链接")));
     }
     let prefix = format!("/assets/{}/", user_ns);
-    if !url.starts_with(&prefix) {
+    if !url.starts_with(&prefix) || url.split(['/', '\\']).any(|part| part == "..") {
         return Ok(Json(ApiResponse::err("文件链接错误")));
     }
     let full_path = PathBuf::from(&state.config.storage_dir).join(url.trim_start_matches('/'));

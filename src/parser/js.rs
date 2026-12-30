@@ -11,7 +11,7 @@ use once_cell::sync::Lazy;
 use reqwest::blocking::Client;
 use reqwest::Method;
 use rquickjs::function::Func;
-use rquickjs::{Context, Object, Runtime, Value};
+use rquickjs::{Context, Module, Object, Runtime, Value};
 use serde_json::{json, Value as JsonValue};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -43,6 +43,15 @@ static JS_DEVICE_ID: Lazy<String> = Lazy::new(|| {
     let generated = Uuid::new_v4().to_string();
     map.insert("__device_id".to_string(), generated.clone());
     generated
+});
+/// The prelude never changes, but parsing it dominated the cost of every script
+/// evaluation. Compile it once and load the bytecode into each fresh context.
+static PRELUDE_BYTECODE: Lazy<Option<Vec<u8>>> = Lazy::new(|| match compile_prelude() {
+    Ok(bytecode) => Some(bytecode),
+    Err(err) => {
+        tracing::warn!("failed to precompile JS prelude, using source: {:?}", err);
+        None
+    }
 });
 type Aes128CbcDecryptor = cbc::Decryptor<Aes128>;
 thread_local! {
@@ -729,7 +738,7 @@ fn eval_js_inner_with_source(
         globals.set("nextChapterUrl", "")?;
         globals.set("rssArticle", Object::new(ctx.clone())?)?;
 
-        eval_script(ctx.clone(), LEGADO_JS_PRELUDE)?;
+        load_prelude(&ctx)?;
 
         if let Some(bindings) = bindings {
             for (key, value) in bindings {
@@ -1072,6 +1081,33 @@ fn java_aes_base64_decode_to_string(input: &str, key: &str, algorithm: &str, iv:
         .ok()
         .and_then(|bytes| String::from_utf8(bytes.to_vec()).ok())
         .unwrap_or_default()
+}
+
+fn compile_prelude() -> anyhow::Result<Vec<u8>> {
+    let rt = Runtime::new()?;
+    let ctx = Context::full(&rt)?;
+    ctx.with(|ctx| Ok(Module::declare(ctx, "legado-prelude", LEGADO_JS_PRELUDE)?.write_le()?))
+}
+
+fn load_prelude(ctx: &rquickjs::Ctx<'_>) -> anyhow::Result<()> {
+    let bytecode = if cfg!(target_endian = "little") {
+        PRELUDE_BYTECODE.as_deref()
+    } else {
+        None
+    };
+    let Some(bytecode) = bytecode else {
+        eval_script(ctx.clone(), LEGADO_JS_PRELUDE)?;
+        return Ok(());
+    };
+    // SAFETY: the bytes were produced by this very QuickJS build in `compile_prelude`,
+    // and live in a static, as required because QuickJS may reference them in place.
+    let module = unsafe { Module::load(ctx.clone(), bytecode)? };
+    let (_, promise) = module.eval()?;
+    // The prelude has no top-level await, so the promise is already settled.
+    if let Some(Err(err)) = promise.result::<Value>() {
+        return Err(anyhow::anyhow!("JS prelude failed: {err}: {:?}", ctx.catch()));
+    }
+    Ok(())
 }
 
 fn eval_script<'js>(ctx: rquickjs::Ctx<'js>, script: &str) -> anyhow::Result<Value<'js>> {

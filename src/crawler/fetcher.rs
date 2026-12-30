@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio::time::sleep;
 
+/// Upper bound for one decoded response, so a bad source cannot exhaust memory.
+const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum HttpMethod {
     GET,
@@ -129,7 +132,17 @@ pub async fn fetch(client: &HttpClient, req: RequestSpec) -> anyhow::Result<Fetc
                             .map(|value| (name.to_string(), value.to_string()))
                     })
                     .collect::<Vec<_>>();
-                let bytes = res.bytes().await?;
+                let bytes = match read_body(res, MAX_BODY_BYTES).await {
+                    Ok(Some(bytes)) => bytes,
+                    Ok(None) => anyhow::bail!("response exceeds {} bytes", MAX_BODY_BYTES),
+                    // A connection dropped halfway is as retryable as a failed connect.
+                    Err(err) if attempt < max_retries => {
+                        last_err = Some(err.into());
+                        sleep(retry_backoff(attempt)).await;
+                        continue;
+                    }
+                    Err(err) => return Err(err.into()),
+                };
                 let mut body = if req
                     .response_type
                     .as_deref()
@@ -164,11 +177,29 @@ pub async fn fetch(client: &HttpClient, req: RequestSpec) -> anyhow::Result<Fetc
         }
 
         if attempt < max_retries {
-            let backoff = 200u64 * (attempt as u64 + 1);
-            sleep(Duration::from_millis(backoff)).await;
+            sleep(retry_backoff(attempt)).await;
         }
     }
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("fetch failed")))
+}
+
+fn retry_backoff(attempt: usize) -> Duration {
+    Duration::from_millis(200 * (attempt as u64 + 1))
+}
+
+/// Read the whole body, or `None` once it grows past `limit`.
+pub(crate) async fn read_body(
+    mut res: reqwest::Response,
+    limit: usize,
+) -> reqwest::Result<Option<Vec<u8>>> {
+    let mut body = Vec::new();
+    while let Some(chunk) = res.chunk().await? {
+        if body.len() + chunk.len() > limit {
+            return Ok(None);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Some(body))
 }
 
 fn decode_body(bytes: &[u8], charset: Option<&str>, content_type: Option<&str>) -> String {
@@ -186,7 +217,15 @@ fn decode_body(bytes: &[u8], charset: Option<&str>, content_type: Option<&str>) 
         }
     }
 
-    String::from_utf8_lossy(bytes).into_owned()
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_string(),
+        // Many older Chinese sites send GBK without declaring it. Only trust that
+        // guess when every byte decodes; otherwise it is merely damaged UTF-8.
+        Err(_) => encoding_rs::GB18030
+            .decode_without_bom_handling_and_without_replacement(bytes)
+            .unwrap_or_else(|| String::from_utf8_lossy(bytes))
+            .into_owned(),
+    }
 }
 
 fn charset_from_content_type(content_type: Option<&str>) -> Option<String> {
@@ -275,5 +314,60 @@ mod tests {
         let text = decode_body(bytes, None, None);
 
         assert!(text.contains("飞卢小说"));
+    }
+
+    #[test]
+    fn decode_body_falls_back_to_gbk_only_for_valid_gbk() {
+        let gbk = b"<p>\xb7\xc9\xc2\xac\xd0\xa1\xcb\xb5</p>";
+        assert_eq!(decode_body(gbk, None, Some("text/html")), "<p>飞卢小说</p>");
+        assert_eq!(decode_body("飞卢小说".as_bytes(), None, None), "飞卢小说");
+
+        let damaged = [b"ok ".as_slice(), b"\xff\xff", " 小说".as_bytes()].concat();
+        assert!(decode_body(&damaged, None, None).starts_with("ok \u{fffd}"));
+    }
+
+    /// Serves the given raw responses, one per connection.
+    async fn raw_server(responses: Vec<&'static str>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            for response in responses {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let _ = socket.read(&mut [0u8; 2048]).await;
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn fetch_retries_when_body_is_cut_off() {
+        let url = raw_server(vec![
+            "HTTP/1.1 200 OK\r\nContent-Length: 50\r\nConnection: close\r\n\r\npartial",
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfull",
+        ])
+        .await;
+        let spec = RequestSpec {
+            url,
+            ..Default::default()
+        };
+
+        let res = fetch(&HttpClient::new(5, None).unwrap(), spec)
+            .await
+            .unwrap();
+
+        assert_eq!(res.body, "full");
+    }
+
+    #[tokio::test]
+    async fn read_body_stops_at_limit() {
+        let response = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789";
+        let url = raw_server(vec![response, response]).await;
+
+        let over = reqwest::get(&url).await.unwrap();
+        assert!(read_body(over, 9).await.unwrap().is_none());
+        let exact = reqwest::get(&url).await.unwrap();
+        assert_eq!(read_body(exact, 10).await.unwrap().unwrap(), b"0123456789");
     }
 }

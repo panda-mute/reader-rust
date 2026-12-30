@@ -1,6 +1,7 @@
 use crate::api::auth::AuthContext;
 use crate::api::AppState;
 use crate::error::error::{ApiResponse, AppError};
+use crate::storage::fs::atomic::{safe_file_name, write_atomic_durable};
 use crate::util::time::now_ts;
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -118,19 +119,17 @@ pub async fn upload_file_to_webdav(
         }
         let filename = field
             .file_name()
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| "file".to_string());
+            .and_then(safe_file_name)
+            .unwrap_or("file")
+            .to_string();
         let data = field
             .bytes()
             .await
             .map_err(|e| AppError::BadRequest(e.to_string()))?;
         let rel = normalize_rel_path(&path)?;
         let dir = join_parts(&home, &rel);
-        fs::create_dir_all(&dir)
-            .await
-            .map_err(|e| AppError::Internal(e.into()))?;
         let target = dir.join(&filename);
-        fs::write(&target, data)
+        write_atomic_durable(&target, data)
             .await
             .map_err(|e| AppError::Internal(e.into()))?;
         let meta = fs::metadata(&target)
@@ -401,7 +400,7 @@ async fn webdav_put(full: &PathBuf, body: Bytes) -> Response {
     if full.exists() && full.is_dir() {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
-    if let Err(_) = fs::write(full, body).await {
+    if write_atomic_durable(full, body).await.is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     StatusCode::CREATED.into_response()

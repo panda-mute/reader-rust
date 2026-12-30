@@ -55,7 +55,13 @@ impl<T> ApiResponse<T> {
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        println!("ERROR: {:?}", self);
+        match &self {
+            // Expected outcomes such as NEED_LOGIN would otherwise drown real failures.
+            AppError::NotFound(_) | AppError::BadRequest(_) => {
+                tracing::debug!("request rejected: {:?}", self)
+            }
+            _ => tracing::error!("request failed: {:?}", self),
+        }
         let (status, message) = match &self {
             AppError::NotFound(msg) => (StatusCode::NOT_FOUND, msg.clone()),
             AppError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg.clone()),

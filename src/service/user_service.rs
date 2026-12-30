@@ -1,6 +1,7 @@
 use crate::app::config::AppConfig;
 use crate::error::error::AppError;
 use crate::model::user::User;
+use crate::storage::fs::atomic::write_atomic_durable;
 use crate::util::crypto::{gen_encrypted_password, random_string};
 use crate::util::time::now_ts;
 use serde_json::Value;
@@ -165,16 +166,13 @@ impl UserService {
 
     pub async fn save_user_config(&self, user_ns: &str, config: Value) -> Result<(), AppError> {
         let dir = self.data_root.join(user_ns);
-        fs::create_dir_all(&dir)
-            .await
-            .map_err(|e| AppError::Internal(e.into()))?;
         let path = dir.join("userConfig.json");
         let mut cfg = config;
         if let Some(obj) = cfg.as_object_mut() {
             obj.insert("@updateTime".to_string(), Value::from(now_ts() * 1000));
         }
         let data = serde_json::to_string(&cfg).map_err(|e| AppError::BadRequest(e.to_string()))?;
-        fs::write(path, data)
+        write_atomic_durable(&path, data)
             .await
             .map_err(|e| AppError::Internal(e.into()))?;
         Ok(())

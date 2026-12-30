@@ -1989,6 +1989,8 @@ watch(() => store.loading, (loading) => {
 })
 
 watch(() => store.book?.bookUrl, () => {
+  // Chapters are matched by index, so leftovers would blend into the next book.
+  clearContinuousChapters()
   loadSavedReadingPosition()
   scheduleRefreshOfflineCacheState()
 })

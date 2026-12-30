@@ -176,9 +176,10 @@ function startServerCaching(count: number) {
   sse.onmessage = (event) => {
     try {
       const data = JSON.parse(event.data)
-      const completed = (data.successCount || 0) + (data.cachedCount || 0) - (data.failedCount || 0)
+      // cachedCount already includes the chapters cached by this run.
+      const completed = (data.cachedCount || 0) + (data.failedCount || 0)
       if (total > 0) {
-        progress.value = Math.min(100, Math.round((Math.max(0, completed) / total) * 100))
+        progress.value = Math.min(100, Math.round((completed / total) * 100))
       }
       currentStatus.value = `服务端缓存中 (${data.cachedCount || 0} 已缓存 / ${data.successCount || 0} 新增)`
     } catch {

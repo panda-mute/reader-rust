@@ -245,7 +245,7 @@ async function startReading() {
   opening.value = true
   try {
     await shelfStore.moveBookToFront(b.bookUrl).catch(() => undefined)
-    await readerStore.loadBook(b)
+    if (!(await readerStore.loadBook(b))) return
     if (!readerStore.chapters.length) {
       appStore.showToast('未能从该书源解析到章节目录', 'warning')
       return
@@ -267,7 +267,7 @@ async function readChapter(index: number) {
   opening.value = true
   try {
     await shelfStore.moveBookToFront(b.bookUrl).catch(() => undefined)
-    await readerStore.loadBook(b)
+    if (!(await readerStore.loadBook(b))) return
     if (!readerStore.chapters.length) {
       appStore.showToast('未能从该书源解析到章节目录', 'warning')
       return

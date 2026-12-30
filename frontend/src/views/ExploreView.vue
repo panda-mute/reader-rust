@@ -121,7 +121,7 @@ async function handleBookClick(book: Book | SearchBook) {
   const targetIndex = b.durChapterIndex || 0
 
   try {
-    await readerStore.loadBook(b)
+    if (!(await readerStore.loadBook(b))) return
     if (!readerStore.chapters.length) {
       appStore.showToast('未能从该书源解析到章节目录', 'warning')
       return

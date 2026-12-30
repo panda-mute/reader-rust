@@ -577,6 +577,7 @@ async function resolveChapterContent(index: number, chapter: BookChapter) {
   }
   return getBookContent({
     chapterUrl: chapter.url,
+    bookUrl: book.value?.bookUrl,
     bookSourceUrl: book.value?.origin,
   })
 }

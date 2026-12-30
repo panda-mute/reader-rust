@@ -244,7 +244,7 @@ async function handleBookClick(book: Book | SearchBook) {
 
   openingBookUrl.value = b.bookUrl
   try {
-    await readerStore.loadBook(b)
+    if (!(await readerStore.loadBook(b))) return
     if (!readerStore.chapters.length) {
       appStore.showToast('未能从该书源解析到章节目录，请尝试其他书源', 'warning')
       return

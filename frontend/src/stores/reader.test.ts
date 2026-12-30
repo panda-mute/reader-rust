@@ -3,7 +3,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { useAppStore } from './app'
 import { useAiBookStore } from './aiBook'
 import { useReaderStore } from './reader'
-import { getBookContent } from '../api/bookshelf'
+import { getBookContent, getChapterList, saveBookProgress } from '../api/bookshelf'
 import { getBrowserCachedChapter } from '../utils/browserCache'
 import { requestMimoSpeechAudio } from '../utils/mimoSpeech'
 
@@ -82,6 +82,7 @@ describe('reader local txt chapters', () => {
     expect(getBrowserCachedChapter).not.toHaveBeenCalled()
     expect(getBookContent).toHaveBeenCalledWith({
       chapterUrl: 'local-txt:abc123#0',
+      bookUrl: 'local-txt:abc123',
       bookSourceUrl: 'local-txt',
       refresh: 0,
     })
@@ -170,5 +171,96 @@ describe('reader local txt chapters', () => {
     expect(requestMimoSpeechAudio).toHaveBeenCalledWith(expect.objectContaining({
       source: 'server', model: 'mimo-v2.5-tts', voice: '冰糖', prompt: '温柔',
     }))
+  })
+})
+
+describe('reader switching books and chapters', () => {
+  const makeBook = (id: string) => ({ name: id, author: '', origin: 'local-txt', bookUrl: `local-txt:${id}` })
+  const makeChapters = (id: string) => [0, 1, 2].map((index) => ({
+    title: `${id}-${index}`, url: `local-txt:${id}#${index}`, index,
+  }))
+  let setItem: ReturnType<typeof vi.fn>
+
+  /** A promise per call, resolved by hand to control the order of responses. */
+  function deferCalls<T>(mock: { mockImplementation: (fn: () => Promise<T>) => unknown }) {
+    const resolvers: Array<(value: T) => void> = []
+    mock.mockImplementation(() => new Promise<T>((resolve) => { resolvers.push(resolve) }))
+    return resolvers
+  }
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    const storage = new Map<string, string>()
+    setItem = vi.fn((key: string, value: string) => { storage.set(key, value) })
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem,
+      removeItem: (key: string) => storage.delete(key),
+      clear: () => storage.clear(),
+    })
+    vi.mocked(getBookContent).mockReset()
+    vi.mocked(getChapterList).mockReset()
+    vi.mocked(saveBookProgress).mockReset().mockResolvedValue('')
+  })
+
+  it('ignores the catalog of a book that is no longer open', async () => {
+    const lists = deferCalls(vi.mocked(getChapterList))
+    const store = useReaderStore()
+
+    const first = store.loadBook(makeBook('a'))
+    const second = store.loadBook(makeBook('b'))
+    lists[1](makeChapters('b'))
+    await expect(second).resolves.toBe(true)
+    lists[0](makeChapters('a'))
+    await expect(first).resolves.toBe(false)
+
+    expect(store.book?.bookUrl).toBe('local-txt:b')
+    expect(store.chapters[0].title).toBe('b-0')
+    expect(store.chaptersLoading).toBe(false)
+  })
+
+  it('does not reuse a chapter preloaded for the previous book', async () => {
+    const store = useReaderStore()
+    vi.mocked(getChapterList).mockResolvedValueOnce(makeChapters('a')).mockResolvedValueOnce(makeChapters('b'))
+    await store.loadBook(makeBook('a'))
+    const contents = deferCalls(vi.mocked(getBookContent))
+    const preload = store.preloadChapterForSpeech(1)
+    await store.loadBook(makeBook('b'))
+    contents[0]('a 的正文')
+    await preload
+
+    vi.mocked(getBookContent).mockResolvedValue('b 的正文')
+    await expect(store.fetchChapterContent(1)).resolves.toBe('b 的正文')
+  })
+
+  it('shows the chapter requested last even if it arrives first', async () => {
+    const store = useReaderStore()
+    vi.mocked(getChapterList).mockResolvedValue(makeChapters('a'))
+    await store.loadBook(makeBook('a'))
+    const contents = deferCalls(vi.mocked(getBookContent))
+
+    const slow = store.loadChapter(1)
+    const fast = store.loadChapter(2)
+    contents[1]('第三章')
+    await expect(fast).resolves.toBe(true)
+    contents[0]('第二章')
+    await expect(slow).resolves.toBe(false)
+
+    expect(store.currentIndex).toBe(2)
+    expect(store.content).toBe('第三章')
+    expect(store.loading).toBe(false)
+  })
+
+  it('stores the catalog once instead of on every scroll', async () => {
+    const store = useReaderStore()
+    vi.mocked(getChapterList).mockResolvedValue(makeChapters('a'))
+    await store.loadBook(makeBook('a'))
+    for (const progress of [0.1, 0.2, 0.3]) store.setChapterScrollProgress(progress)
+
+    const catalogWrites = setItem.mock.calls.filter(([key]) => key === 'reader-last-session-chapters')
+    expect(catalogWrites).toHaveLength(1)
+    const session = store.getPersistedReaderSession()
+    expect(session?.chapterScrollProgress).toBe(0.3)
+    expect(session?.chapters).toHaveLength(3)
   })
 })

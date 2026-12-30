@@ -252,7 +252,7 @@ async function handleBookClick(book: Book | SearchBook) {
     await shelfStore.moveBookToFront(b.bookUrl).catch(() => undefined)
     const loadBookTask = readerStore.loadBook(b)
     await router.push('/reader')
-    await loadBookTask
+    if (!(await loadBookTask)) return
     await readerStore.loadChapter(targetIndex)
   } finally {
     openingBookUrl.value = ''
